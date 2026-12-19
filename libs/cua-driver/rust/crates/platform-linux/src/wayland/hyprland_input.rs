@@ -184,7 +184,7 @@ impl ActionCancellation {
         (CancelOnDrop(cancellation.clone()), cancellation)
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.0.load(Ordering::Acquire) {
             return Err(ActionCancelled.into());
         }
@@ -1235,8 +1235,7 @@ fn execute_text_routed(
     route: DeliveryRoute,
 ) -> Result<Value> {
     if route == DeliveryRoute::Foreground && super::hyprland_virtual::enabled() {
-        cancellation.check()?;
-        return super::hyprland_virtual::execute_text(pid, address, text);
+        return super::hyprland_virtual::execute_text(pid, address, text, &cancellation);
     }
     let actions = text_actions(text)?;
     ensure!(
@@ -1268,10 +1267,7 @@ fn execute_actions_routed(
     let (pid, address) = target;
     cancellation.check()?;
     if route == DeliveryRoute::Foreground && super::hyprland_virtual::enabled() {
-        if let Some(started) = started {
-            let _ = started.send(());
-        }
-        return super::hyprland_virtual::execute(pid, address, &actions);
+        return super::hyprland_virtual::execute(pid, address, &actions, started, &cancellation);
     }
     ensure!(enabled(), "Hyprland isolated input is unavailable");
     ensure!(

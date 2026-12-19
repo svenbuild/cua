@@ -46,6 +46,32 @@ use super::super::text_keys::{
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
+/// The compositor a keyboard session types into: its Wayland socket, the
+/// window with keyboard focus (`None` while none has it, such as at a lock
+/// screen) and the active layout group keys go out in.
+pub(in crate::wayland) trait Compositor {
+    const NAME: &'static str;
+    fn wayland_socket() -> Result<std::os::unix::net::UnixStream>;
+    fn keyboard_focus() -> Result<Option<u64>>;
+    fn keyboard_layout() -> Result<u32>;
+}
+
+/// niri, reached through its attested socket and IPC.
+pub(in crate::wayland) struct Niri;
+
+impl Compositor for Niri {
+    const NAME: &'static str = "niri";
+    fn wayland_socket() -> Result<std::os::unix::net::UnixStream> {
+        super::attested_wayland_socket()
+    }
+    fn keyboard_focus() -> Result<Option<u64>> {
+        super::keyboard_focus()
+    }
+    fn keyboard_layout() -> Result<u32> {
+        super::keyboard_layout()
+    }
+}
+
 /// The whole call's budget: setup, then this much per key.
 const CALL_BASE: Duration = Duration::from_secs(3);
 const PER_KEY: Duration = Duration::from_millis(100);
@@ -145,7 +171,7 @@ fn split<'t>(
         }
         if spare == 0 {
             return Err(refused(format!(
-                "U+{:04X} is absent from the active layout and niri's keymap has no spare key",
+                "U+{:04X} is absent from the active layout and the compositor's keymap has no spare key",
                 u32::from(c)
             )));
         }
@@ -183,7 +209,8 @@ fn extend(
             )
         })
         .collect();
-    let end = symbols_end(map).ok_or_else(|| refused("niri's keymap has an unexpected layout"))?;
+    let end = symbols_end(map)
+        .ok_or_else(|| refused("the compositor's keymap has an unexpected layout"))?;
     let (head, tail) = map.split_at(end);
     let text = format!("{head}{entries}{tail}");
     let extended = compile(&text)?;
@@ -194,7 +221,7 @@ fn extend(
         .collect();
     if !unchanged(xkb, keymap, &extended, &used) {
         return Err(refused(
-            "extending niri's keymap would change existing keys",
+            "extending the compositor's keymap would change existing keys",
         ));
     }
     Ok((extended, text))
@@ -340,7 +367,11 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[String], name: &str)
                 .filter(|&other| other != group)
                 .find_map(|other| find(xkb, &keymap, other, sym))
         })
-        .ok_or_else(|| refused(format!("key {name:?} is in no layout of niri's keymap")))?;
+        .ok_or_else(|| {
+            refused(format!(
+                "key {name:?} is in no layout of the compositor's keymap"
+            ))
+        })?;
     for modifier in modifiers {
         let name = match modifier.as_str() {
             "ctrl" => xkb::MOD_NAME_CTRL,
@@ -351,7 +382,7 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[String], name: &str)
         };
         key.modifiers |= 1_u32
             .checked_shl(keymap.mod_get_index(name))
-            .ok_or_else(|| refused(format!("niri's keymap has no {name} modifier")))?;
+            .ok_or_else(|| refused(format!("the compositor's keymap has no {name} modifier")))?;
     }
     Ok(key)
 }
@@ -363,11 +394,19 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[String], name: &str)
 /// A stop after some characters went out reports how many, without the
 /// `foreground_unavailable` code that means nothing happened.
 pub(in crate::wayland) fn type_text(expected: Option<u64>, text: &str) -> Result<()> {
+    type_text_on::<Niri>(expected, text)
+}
+
+/// [`type_text`] on any [`Compositor`].
+pub(in crate::wayland) fn type_text_on<C: Compositor>(
+    expected: Option<u64>,
+    text: &str,
+) -> Result<()> {
     if text.is_empty() {
         return Ok(());
     }
     let (total, sent, typed, finished) =
-        run_session(expected, text.chars().count(), |xkb, map, group| {
+        run_session::<C>(expected, text.chars().count(), |xkb, map, group| {
             plan_text(xkb, map, group, text)
         })?;
     outcome(sent, total, typed, finished)
@@ -382,7 +421,16 @@ pub(in crate::wayland) fn press(
     modifiers: &[String],
     name: &str,
 ) -> Result<()> {
-    let (_, sent, typed, finished) = run_session(expected, 1, |xkb, map, group| {
+    press_on::<Niri>(expected, modifiers, name)
+}
+
+/// [`press`] on any [`Compositor`].
+pub(in crate::wayland) fn press_on<C: Compositor>(
+    expected: Option<u64>,
+    modifiers: &[String],
+    name: &str,
+) -> Result<()> {
+    let (_, sent, typed, finished) = run_session::<C>(expected, 1, |xkb, map, group| {
         Ok(vec![Part {
             keys: vec![plan_key(xkb, map, group, modifiers, name)?],
             extended: None,
@@ -411,12 +459,12 @@ fn session_deadline(now: Instant, keys: usize, call: Option<Instant>) -> Instant
 }
 
 /// One call's keyboard session: bind a keyboard to the window with keyboard
-/// focus, send the keys `plan` makes from niri's keymap and active layout,
+/// focus, send the keys `plan` makes from the compositor's keymap and active layout,
 /// then always finish in the layout active by then: the user may have
 /// switched layouts, or focus moved to a window with its own, during the
 /// call. Returns the planned key count, how far the send got, its result
 /// and the finish's.
-fn run_session(
+fn run_session<C: Compositor>(
     expected: Option<u64>,
     keys: usize,
     plan: impl FnOnce(&Xkb1, &str, u32) -> Result<Vec<Part>>,
@@ -428,24 +476,33 @@ fn run_session(
         keys,
         crate::input::action::current().map(|action| action.deadline()),
     );
-    let focused = super::keyboard_focus().map_err(super::input_unavailable)?;
-    let target = admitted_target(expected, focused)?;
-    let group = super::keyboard_layout().map_err(super::input_unavailable)?;
-    let mut keyboard = Keyboard::bind(deadline).map_err(|error| refused(format!("{error:#}")))?;
+    let focused = C::keyboard_focus().map_err(super::input_unavailable)?;
+    let target = admitted_target(C::NAME, expected, focused)?;
+    let group = C::keyboard_layout().map_err(super::input_unavailable)?;
+    let mut keyboard =
+        Keyboard::bind::<C>(deadline).map_err(|error| refused(format!("{error:#}")))?;
     let parts = plan(xkb, &keyboard.base.text, group)?;
     let total = parts.iter().map(|part| part.keys.len()).sum();
     let mut sent = Sent::default();
-    let typed = type_parts(&mut keyboard, &parts, group, deadline, &mut sent, |sent| {
-        let observed = super::keyboard_focus().map_err(super::input_unavailable)?;
-        if crate::interaction::policy::focused(
-            &target,
-            &crate::interaction::facts::Fact::Known(observed),
-        ) {
-            return Ok(());
-        }
-        Err(focus_moved(target, observed, sent))
-    });
-    let finished = keyboard.finish(closing_group(super::keyboard_layout(), group));
+    let typed = type_parts(
+        C::NAME,
+        &mut keyboard,
+        &parts,
+        group,
+        deadline,
+        &mut sent,
+        |sent| {
+            let observed = C::keyboard_focus().map_err(super::input_unavailable)?;
+            if crate::interaction::policy::focused(
+                &target,
+                &crate::interaction::facts::Fact::Known(observed),
+            ) {
+                return Ok(());
+            }
+            Err(focus_moved(C::NAME, target, observed, sent))
+        },
+    );
+    let finished = keyboard.finish(closing_group(C::keyboard_layout(), group));
     Ok((total, sent, typed, finished))
 }
 
@@ -458,7 +515,7 @@ fn closing_group(current: Result<u32>, start: u32) -> u32 {
 /// The window a call types into: the one with keyboard focus, which must be
 /// `expected` when the caller activated a window, since another window may
 /// have taken focus after the activation was confirmed.
-fn admitted_target(expected: Option<u64>, focused: Option<u64>) -> Result<u64> {
+fn admitted_target(name: &str, expected: Option<u64>, focused: Option<u64>) -> Result<u64> {
     match (expected, focused) {
         (Some(expected), focused)
             if crate::interaction::policy::focused(
@@ -469,12 +526,12 @@ fn admitted_target(expected: Option<u64>, focused: Option<u64>) -> Result<u64> {
             Ok(expected)
         }
         (_, None) => Err(anyhow!(
-            "foreground_unavailable: no niri window has keyboard focus (the screen may be \
-             locked, or the overview, a layer-shell surface or a niri dialog has it); nothing \
-             was typed"
+            "foreground_unavailable: no {name} window has keyboard focus (the screen may be \
+             locked, or the overview, a layer-shell surface or a {name} dialog has it); \
+             nothing was typed"
         )),
         (Some(expected), Some(focused)) => Err(anyhow!(
-            "foreground_unavailable: niri keyboard focus is on window {focused}, not window \
+            "foreground_unavailable: {name} keyboard focus is on window {focused}, not window \
              {expected}; nothing was typed"
         )),
         (None, Some(focused)) => Ok(focused),
@@ -484,15 +541,15 @@ fn admitted_target(expected: Option<u64>, focused: Option<u64>) -> Result<u64> {
 /// Focus left `target` for `focused`. niri can move focus between its answer
 /// and the next key, so once keys went out the last one may have reached the
 /// window that has focus now; niri offers no check that is atomic with a key.
-fn focus_moved(target: u64, focused: Option<u64>, sent: usize) -> anyhow::Error {
+fn focus_moved(name: &str, target: u64, focused: Option<u64>, sent: usize) -> anyhow::Error {
     let now = focused.map_or_else(|| "no window".to_owned(), |id| format!("window {id}"));
     if sent == 0 {
         return anyhow!(
-            "foreground_unavailable: niri keyboard focus moved from window {target} to {now}"
+            "foreground_unavailable: {name} keyboard focus moved from window {target} to {now}"
         );
     }
     anyhow!(
-        "foreground_unavailable: niri keyboard focus moved from window {target} to {now}; \
+        "foreground_unavailable: {name} keyboard focus moved from window {target} to {now}; \
          the last key sent may have reached {now}"
     )
 }
@@ -523,10 +580,10 @@ fn outcome(sent: Sent, total: usize, typed: Result<()>, finished: Result<()>) ->
     match (typed, finished) {
         (typed, Ok(())) => typed,
         (Ok(()), Err(error)) => Err(error.context(format!(
-            "typed all {total} characters, but could not put niri's keymap back"
+            "typed all {total} characters, but could not put the compositor's keymap back"
         ))),
         (Err(typed), Err(error)) => Err(anyhow!(
-            "{typed:#}; also could not put niri's keymap back: {error:#}"
+            "{typed:#}; also could not put the compositor's keymap back: {error:#}"
         )),
     }
 }
@@ -542,6 +599,7 @@ trait Strokes {
 /// first key, once `still_focused` (told how many keys went out) admits the
 /// key and the deadline has not passed. `sent` counts the keys that went out.
 fn type_parts(
+    name: &str,
     keyboard: &mut impl Strokes,
     parts: &[Part],
     group: u32,
@@ -552,7 +610,7 @@ fn type_parts(
     for part in parts {
         for (index, key) in part.keys.iter().enumerate() {
             if Instant::now() >= deadline {
-                bail!("foreground_unavailable: niri text input ran out of time");
+                bail!("foreground_unavailable: {name} text input ran out of time");
             }
             still_focused(sent.done)?;
             if let (0, Some(map)) = (index, &part.extended) {
@@ -582,7 +640,7 @@ struct State {
     error: Option<String>,
 }
 
-/// A virtual keyboard on the attested niri, holding niri's keymap.
+/// A virtual keyboard on the attested niri, holding the compositor's keymap.
 struct Keyboard {
     connection: Connection,
     queue: EventQueue<State>,
@@ -596,10 +654,11 @@ struct Keyboard {
 }
 
 impl Keyboard {
-    fn bind(deadline: Instant) -> Result<Self> {
-        let socket = super::attested_wayland_socket()?;
-        let connection =
-            Connection::from_socket(socket).context("connect to niri's Wayland display")?;
+    fn bind<C: Compositor>(deadline: Instant) -> Result<Self> {
+        let name = C::NAME;
+        let socket = C::wayland_socket()?;
+        let connection = Connection::from_socket(socket)
+            .with_context(|| format!("connect to {name}'s Wayland display"))?;
         let mut queue = connection.new_event_queue::<State>();
         let handle = queue.handle();
         connection.display().get_registry(&handle, ());
@@ -607,11 +666,14 @@ impl Keyboard {
         super::super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
         // The seats' names.
         super::super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
-        let seat = state.seats.selected().context("niri exposes no wl_seat")?;
+        let seat = state
+            .seats
+            .selected()
+            .with_context(|| format!("{name} exposes no wl_seat"))?;
         let manager = state
             .manager
             .clone()
-            .context("niri exposes no zwp_virtual_keyboard_manager_v1")?;
+            .with_context(|| format!("{name} exposes no zwp_virtual_keyboard_manager_v1"))?;
         let wl_keyboard = seat.get_keyboard(&handle, ());
         super::super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
         wl_keyboard.release();
@@ -621,7 +683,7 @@ impl Keyboard {
         let base = state
             .keymap
             .take()
-            .context("niri sent no keyboard keymap")?;
+            .with_context(|| format!("{name} sent no keyboard keymap"))?;
         let device = manager.create_virtual_keyboard(&seat, &handle, ());
         device.keymap(1, base.file.as_fd(), base.size);
         Ok(Self {
@@ -717,17 +779,18 @@ fn keymap_file(map: &str) -> Result<File> {
 fn read_keymap(fd: OwnedFd, size: u32) -> Result<Keymap, String> {
     if size == 0 || size > MAX_KEYMAP {
         return Err(format!(
-            "niri's keymap size {size} is outside 1..={MAX_KEYMAP}"
+            "the compositor's keymap size {size} is outside 1..={MAX_KEYMAP}"
         ));
     }
     let file = File::from(fd);
     let mut bytes = vec![0; size as usize];
     file.read_exact_at(&mut bytes, 0)
-        .map_err(|error| format!("read niri's keymap: {error}"))?;
+        .map_err(|error| format!("read the compositor's keymap: {error}"))?;
     if bytes.pop() != Some(0) {
-        return Err("niri's keymap lacks its NUL terminator".into());
+        return Err("the compositor's keymap lacks its NUL terminator".into());
     }
-    let text = String::from_utf8(bytes).map_err(|error| format!("niri's keymap: {error}"))?;
+    let text =
+        String::from_utf8(bytes).map_err(|error| format!("the compositor's keymap: {error}"))?;
     Ok(Keymap { file, size, text })
 }
 
@@ -1025,7 +1088,10 @@ mod tests {
         let parts = plan_text(xkb1().unwrap(), US_DE, 0, "a→").unwrap();
         let mut recorder = Recorder::default();
         let mut sent = Sent::default();
-        type_parts(&mut recorder, &parts, 0, later(), &mut sent, |_| Ok(())).unwrap();
+        type_parts("niri", &mut recorder, &parts, 0, later(), &mut sent, |_| {
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(recorder.events[0], "keymap");
         assert_eq!(recorder.events.len(), 3);
         assert_eq!(sent.done, 2);
@@ -1037,7 +1103,7 @@ mod tests {
         let mut recorder = Recorder::default();
         let mut sent = Sent::default();
         let mut checks = 0;
-        let typed = type_parts(&mut recorder, &parts, 0, later(), &mut sent, |_| {
+        let typed = type_parts("niri", &mut recorder, &parts, 0, later(), &mut sent, |_| {
             checks += 1;
             anyhow::ensure!(
                 checks <= 2,
@@ -1056,7 +1122,7 @@ mod tests {
 
         // Focus gone before the first key: nothing went out.
         let mut sent = Sent::default();
-        let typed = type_parts(&mut recorder, &parts, 0, later(), &mut sent, |_| {
+        let typed = type_parts("niri", &mut recorder, &parts, 0, later(), &mut sent, |_| {
             anyhow::bail!("foreground_unavailable: niri keyboard focus moved")
         });
         let refused = outcome(sent, 5, typed, Ok(())).unwrap_err();
@@ -1082,13 +1148,13 @@ mod tests {
         assert_eq!(
             both,
             "type_text stopped after 2 of 5 characters: foreground_timeout: deadline passed; \
-             also could not put niri's keymap back: keymap upload failed"
+             also could not put the compositor's keymap back: keymap upload failed"
         );
     }
 
     #[test]
     fn a_focus_move_after_some_keys_says_the_last_may_have_reached_the_new_window() {
-        let before = focus_moved(3, Some(4), 0).to_string();
+        let before = focus_moved("niri", 3, Some(4), 0).to_string();
         assert!(!before.contains("may have reached"), "{before}");
         let after = outcome(
             Sent {
@@ -1096,7 +1162,7 @@ mod tests {
                 underway: false,
             },
             400,
-            Err(focus_moved(3, Some(4), 7)),
+            Err(focus_moved("niri", 3, Some(4), 7)),
             Ok(()),
         )
         .unwrap_err();
@@ -1110,10 +1176,10 @@ mod tests {
 
     #[test]
     fn a_window_scoped_call_types_only_into_the_window_it_activated() {
-        assert_eq!(admitted_target(Some(5), Some(5)).unwrap(), 5);
-        assert_eq!(admitted_target(None, Some(6)).unwrap(), 6);
+        assert_eq!(admitted_target("niri", Some(5), Some(5)).unwrap(), 5);
+        assert_eq!(admitted_target("niri", None, Some(6)).unwrap(), 6);
         for (expected, focused) in [(Some(5), Some(6)), (Some(5), None), (None, None)] {
-            let error = admitted_target(expected, focused).unwrap_err();
+            let error = admitted_target("niri", expected, focused).unwrap_err();
             assert_eq!(
                 crate::input::foreground::error_code(&error),
                 Some(crate::input::foreground::CODE_UNAVAILABLE),
@@ -1122,7 +1188,9 @@ mod tests {
             assert!(error.to_string().ends_with("nothing was typed"), "{error}");
         }
         assert_eq!(
-            admitted_target(Some(5), Some(6)).unwrap_err().to_string(),
+            admitted_target("niri", Some(5), Some(6))
+                .unwrap_err()
+                .to_string(),
             "foreground_unavailable: niri keyboard focus is on window 6, not window 5; \
              nothing was typed"
         );
@@ -1154,7 +1222,9 @@ mod tests {
                 ..Recorder::default()
             };
             let mut sent = Sent::default();
-            let typed = type_parts(&mut recorder, &parts, 0, later(), &mut sent, |_| Ok(()));
+            let typed = type_parts("niri", &mut recorder, &parts, 0, later(), &mut sent, |_| {
+                Ok(())
+            });
             let stopped = outcome(sent, 5, typed, Ok(())).unwrap_err();
             assert_eq!(stopped.to_string(), message);
             assert_eq!(crate::input::foreground::error_code(&stopped), None);
@@ -1181,9 +1251,15 @@ mod tests {
         let parts = plan_text(xkb1().unwrap(), US_DE, 0, "hello").unwrap();
         let mut recorder = Recorder::default();
         let mut sent = Sent::default();
-        let typed = type_parts(&mut recorder, &parts, 0, Instant::now(), &mut sent, |_| {
-            Ok(())
-        });
+        let typed = type_parts(
+            "niri",
+            &mut recorder,
+            &parts,
+            0,
+            Instant::now(),
+            &mut sent,
+            |_| Ok(()),
+        );
         assert!(recorder.events.is_empty());
         assert!(typed.unwrap_err().to_string().contains("ran out of time"));
     }

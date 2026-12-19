@@ -3,22 +3,22 @@
 
 //! Foreground input on Hyprland without the Cua plugin.
 //!
-//! Uses the wlroots `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1`
-//! protocols that Hyprland exposes. Input goes to the user's seat, so the
-//! target window is focused first and focus is re-checked before every
-//! action and every text chunk; nothing is sent when focus cannot be proven.
+//! Keys and text go through the virtual-keyboard session niri uses
+//! ([`super::niri::keyboard`]): it carries Hyprland's own keymap, so every
+//! character goes out on the key the user's layout has it on (Chromium and
+//! Electron read the DOM `code` from it), and characters the layout lacks go
+//! on spare keys. The pointer is a `zwlr_virtual_pointer_v1` on the user's
+//! seat.
 //!
-//! Each keyboard upload carries a keymap holding exactly the keysyms it
-//! needs, so text and keys come out the same under any user layout
-//! (German, Swiss, ...), including characters that layout has no key for.
+//! Input goes to the user's seat, so the target window is focused first and
+//! focus, the session lock and DPMS are checked again before every action and
+//! every key; any failed check stops the call. Points must lie inside the
+//! target window, but a popup or floating window above that point still
+//! receives the click: Hyprland reports no stacking for layer surfaces.
 //!
 //! Opt-in: `CUA_DRIVER_RS_HYPRLAND_VIRTUAL_INPUT=1`, used only while the
 //! plugin's input sockets are absent.
 
-use std::ffi::CString;
-use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, FromRawFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -31,26 +31,16 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
-use super::hyprland_input::Action;
-use super::virtual_keyboard::protocol::{
-    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
-    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
-};
-use super::xkb;
+use super::hyprland_input::{Action, ActionCancellation};
+use super::niri::keyboard::{press_on, type_text_on, Compositor};
 
 pub const ENV: &str = "CUA_DRIVER_RS_HYPRLAND_VIRTUAL_INPUT";
 
-const KEY_RELEASED: u32 = 0;
-const KEY_PRESSED: u32 = 1;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
-/// Re-check focus after this many typed characters.
-const TEXT_CHUNK: usize = 16;
-/// A new virtual keyboard drops its first events on Hyprland; wait this long
-/// after the keymap upload before the first real key.
-const KEYBOARD_SETTLE: Duration = Duration::from_millis(60);
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(600);
+const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether this fallback handles foreground input right now.
 pub fn enabled() -> bool {
@@ -60,145 +50,247 @@ pub fn enabled() -> bool {
         && !super::hyprland_input::enabled()
 }
 
-fn refusal(code: &str, detail: impl Into<String>) -> Value {
-    json!({"ok": false, "code": code, "detail": detail.into(), "route": "hyprland_virtual"})
+struct Hyprland;
+
+impl Compositor for Hyprland {
+    const NAME: &'static str = "Hyprland";
+    fn wayland_socket() -> Result<std::os::unix::net::UnixStream> {
+        super::hyprland::attested_wayland_socket()
+    }
+    fn keyboard_focus() -> Result<Option<u64>> {
+        if super::hyprland::any_output_asleep()? {
+            return Ok(None);
+        }
+        super::hyprland::keyboard_focus()
+    }
+    fn keyboard_layout() -> Result<u32> {
+        super::hyprland::keyboard_layout()
+    }
+}
+
+fn refusal(detail: impl Into<String>) -> Value {
+    json!({
+        "ok": false,
+        "code": "foreground_unavailable",
+        "detail": detail.into(),
+        "route": "hyprland_virtual",
+    })
+}
+
+/// A stop after `done` actions or keys went out, or while one was underway.
+fn partial(done: usize, detail: impl Into<String>) -> Value {
+    json!({
+        "ok": false,
+        "code": "foreground_partial_unknown",
+        "detail": detail.into(),
+        "delivery": {"delivered_count": done},
+        "route": "hyprland_virtual",
+    })
 }
 
 /// Run window-local `actions` on the window at `address` owned by `pid`.
-pub fn execute(pid: u32, address: u64, actions: &[Action]) -> Result<Value> {
-    if let Some(refused) = preflight(pid, address)? {
-        return Ok(refused);
+/// `started` fires once the first input has gone out.
+pub(crate) fn execute(
+    pid: u32,
+    address: u64,
+    actions: &[Action],
+    mut started: Option<tokio::sync::oneshot::Sender<()>>,
+    cancellation: &ActionCancellation,
+) -> Result<Value> {
+    if let Err(error) = preflight(pid, address) {
+        return Ok(refusal(format!("{error:#}; nothing was sent")));
     }
-    let mut devices = Devices::connect()?;
-    for action in actions {
-        if !focused(pid, address)? {
-            return Ok(refusal(
-                "foreground_keyboard_focus",
-                "target window lost focus; nothing more was sent",
+    let mut pointer = None;
+    for (done, action) in actions.iter().enumerate() {
+        if let Err(error) = cancellation.check().and_then(|()| ready(pid, address)) {
+            return Ok(match done {
+                0 => refusal(format!("{error:#}; nothing was sent")),
+                _ => partial(done, format!("stopped after {done} actions: {error:#}")),
+            });
+        }
+        if let Err(error) = run(action, pid, address, &mut pointer, &mut started) {
+            return Ok(partial(
+                done,
+                format!("action {} may have gone out: {error:#}", done + 1),
             ));
         }
-        match action {
-            Action::Activate => {}
-            Action::Click {
-                x,
-                y,
-                button,
-                count,
-            } => {
-                devices.move_local(address, *x, *y)?;
-                let button = linux_button(*button)?;
-                for _ in 0..(*count).max(1) {
-                    devices.button(button, ButtonState::Pressed)?;
-                    devices.button(button, ButtonState::Released)?;
-                }
-            }
-            Action::Hover { x, y } => devices.move_local(address, *x, *y)?,
-            Action::Key { key, modifiers } => devices.key(key, modifiers)?,
-            Action::Scroll {
-                point,
-                direction,
-                amount,
-            } => {
-                if let Some((x, y)) = point {
-                    devices.move_local(address, *x, *y)?;
-                }
-                devices.scroll(direction, *amount)?;
-            }
-            Action::Drag {
-                from,
-                to,
-                duration_ms,
-            } => {
-                devices.move_local(address, from.0, from.1)?;
-                devices.button(BTN_LEFT, ButtonState::Pressed)?;
-                let steps = (*duration_ms / 16).clamp(4, 60);
-                for step in 1..=steps {
-                    let t = step as f64 / steps as f64;
-                    let x = from.0 + (to.0 - from.0) * t;
-                    let y = from.1 + (to.1 - from.1) * t;
-                    devices.move_local(address, x, y)?;
-                    std::thread::sleep(Duration::from_millis(*duration_ms / steps));
-                }
-                devices.button(BTN_LEFT, ButtonState::Released)?;
-            }
-            Action::TextKey { .. } => {
-                return Ok(refusal(
-                    "unsupported_operation",
-                    "physical text keys are not used here; text goes through execute_text",
-                ))
-            }
-        }
+    }
+    if let Some(started) = started.take() {
+        let _ = started.send(());
     }
     Ok(json!({"ok": true, "route": "hyprland_virtual"}))
 }
 
-/// Type `text` into the focused window at `address`, layout-independent.
-pub fn execute_text(pid: u32, address: u64, text: &str) -> Result<Value> {
-    if text.is_empty() {
-        return Ok(refusal(
-            "invalid_argument",
-            "foreground text must not be empty",
-        ));
+/// Type `text` into the window at `address` owned by `pid`.
+pub(crate) fn execute_text(
+    pid: u32,
+    address: u64,
+    text: &str,
+    cancellation: &ActionCancellation,
+) -> Result<Value> {
+    if let Err(error) = preflight(pid, address).and_then(|()| cancellation.check()) {
+        return Ok(refusal(format!("{error:#}; nothing was typed")));
     }
-    if let Some(refused) = preflight(pid, address)? {
-        return Ok(refused);
-    }
-    let mut devices = Devices::connect()?;
-    let chars: Vec<char> = text.chars().collect();
-    let keysyms = chars
-        .iter()
-        .map(|&c| char_keysym(c))
-        .collect::<Result<Vec<_>>>()?;
-    let keyboard = devices.keyboard(&keysyms)?;
-    let mut typed = 0;
-    for chunk in keysyms.chunks(TEXT_CHUNK) {
-        if !focused(pid, address)? {
-            return Ok(json!({
-                "ok": false,
-                "code": "foreground_partial_unknown",
-                "detail": format!("target lost focus after {typed} of {} characters", chars.len()),
-                "delivery": {"delivered_count": typed},
-                "route": "hyprland_virtual",
-            }));
-        }
-        devices.type_keysyms(&keyboard, chunk)?;
-        typed += chunk.len();
-    }
-    keyboard.proxy.destroy();
-    devices.roundtrip()?;
-    Ok(json!({"ok": true, "route": "hyprland_virtual", "typed": typed}))
+    Ok(match type_text_on::<Hyprland>(Some(address), text) {
+        Ok(()) => json!({"ok": true, "route": "hyprland_virtual"}),
+        Err(error) => keyboard_error(error),
+    })
 }
 
-/// Refuse up front when input cannot reach a proven target.
-fn preflight(pid: u32, address: u64) -> Result<Option<Value>> {
-    if super::hyprland::session_locked().unwrap_or(false) {
-        return Ok(Some(refusal("session_locked", "the session is locked")));
+/// A keyboard session error: a refusal when nothing went out, else partial.
+fn keyboard_error(error: anyhow::Error) -> Value {
+    let detail = format!("{error:#}");
+    if detail.starts_with("type_text stopped after") || detail.contains("may have gone out") {
+        partial(0, detail)
+    } else {
+        refusal(detail)
     }
-    if super::hyprland::any_output_asleep().unwrap_or(false) {
-        return Ok(Some(refusal(
-            "compositor_dpms_off",
-            "an output is in DPMS standby",
-        )));
-    }
-    if !focused(pid, address)? {
-        super::hyprland::focus_window(address)?;
-        let deadline = Instant::now() + FOCUS_TIMEOUT;
-        while !focused(pid, address)? {
-            if Instant::now() > deadline {
-                return Ok(Some(refusal(
-                    "foreground_keyboard_focus",
-                    "Hyprland did not give the target window focus (a layer may hold the \
-                     keyboard); nothing was sent",
-                )));
+}
+
+fn run(
+    action: &Action,
+    pid: u32,
+    address: u64,
+    slot: &mut Option<Pointer>,
+    started: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<()> {
+    match action {
+        Action::Activate => Ok(()),
+        Action::Key { key, modifiers } => {
+            let modifiers = modifiers
+                .iter()
+                .map(|m| modifier(m))
+                .collect::<Result<Vec<_>>>()?;
+            press_on::<Hyprland>(Some(address), &modifiers, &super::chord_keysym(key))
+        }
+        Action::TextKey { .. } => bail!("text goes through execute_text"),
+        Action::Click {
+            x,
+            y,
+            button,
+            count,
+        } => {
+            let frame = Frame::of(pid, address)?;
+            let button = linux_button(*button)?;
+            let pointer = pointer(slot)?;
+            pointer.move_to(frame.point(*x, *y)?)?;
+            for _ in 0..(*count).max(1) {
+                pointer.button(button, ButtonState::Pressed)?;
+                pointer.button(button, ButtonState::Released)?;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            Ok(())
+        }
+        Action::Hover { x, y } => {
+            let frame = Frame::of(pid, address)?;
+            pointer(slot)?.move_to(frame.point(*x, *y)?)
+        }
+        Action::Scroll {
+            point,
+            direction,
+            amount,
+        } => {
+            let frame = Frame::of(pid, address)?;
+            let (x, y) = point.unwrap_or((frame.width / 2.0, frame.height / 2.0));
+            let pointer = pointer(slot)?;
+            pointer.move_to(frame.point(x, y)?)?;
+            pointer.scroll(direction, *amount)
+        }
+        Action::Drag {
+            from,
+            to,
+            duration_ms,
+        } => {
+            // One frame for the whole gesture: dragging a title bar moves the
+            // window, and the end point must not chase it.
+            let frame = Frame::of(pid, address)?;
+            let (start, end) = (frame.point(from.0, from.1)?, frame.point(to.0, to.1)?);
+            let pointer = pointer(slot)?;
+            pointer.move_to(start)?;
+            pointer.button(BTN_LEFT, ButtonState::Pressed)?;
+            if let Some(started) = started.take() {
+                let _ = started.send(());
+            }
+            let moved = drag_path(pointer, start, end, *duration_ms);
+            let released = pointer.button(BTN_LEFT, ButtonState::Released);
+            moved.and(released)
         }
     }
-    Ok(None)
 }
 
-fn focused(pid: u32, address: u64) -> Result<bool> {
-    super::hyprland::target_is_active(address, Some(pid))
+/// The call's virtual pointer, made on first use.
+fn pointer(slot: &mut Option<Pointer>) -> Result<&mut Pointer> {
+    if slot.is_none() {
+        *slot = Some(Pointer::connect()?);
+    }
+    Ok(slot.as_mut().expect("pointer was just connected"))
+}
+
+fn drag_path(
+    pointer: &mut Pointer,
+    start: (f64, f64),
+    end: (f64, f64),
+    duration_ms: u64,
+) -> Result<()> {
+    let steps = (duration_ms / 16).clamp(4, 60);
+    for step in 1..=steps {
+        let t = step as f64 / steps as f64;
+        pointer.move_to((
+            start.0 + (end.0 - start.0) * t,
+            start.1 + (end.1 - start.1) * t,
+        ))?;
+        std::thread::sleep(Duration::from_millis(duration_ms / steps));
+    }
+    Ok(())
+}
+
+/// Focus the target unless it has focus, then prove it does. A lock or a
+/// sleeping output refuses at once: focusing cannot change either.
+fn preflight(pid: u32, address: u64) -> Result<()> {
+    available()?;
+    if ready(pid, address).is_ok() {
+        return Ok(());
+    }
+    super::hyprland::focus_window(address)?;
+    let deadline = Instant::now() + FOCUS_TIMEOUT;
+    loop {
+        match ready(pid, address) {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() > deadline => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// The session is unlocked, every output is awake and the target has
+/// keyboard focus. Fails closed when any of it cannot be read.
+fn ready(pid: u32, address: u64) -> Result<()> {
+    available()?;
+    if !super::hyprland::target_is_active(address, Some(pid))? {
+        bail!("the target window does not have keyboard focus (a layer may hold the keyboard)");
+    }
+    Ok(())
+}
+
+/// The session is unlocked and every output is awake.
+fn available() -> Result<()> {
+    if super::hyprland::session_locked()? {
+        bail!("the session is locked");
+    }
+    if super::hyprland::any_output_asleep()? {
+        bail!("an output is in DPMS standby");
+    }
+    Ok(())
+}
+
+fn modifier(name: &str) -> Result<String> {
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => "ctrl",
+        "shift" => "shift",
+        "alt" | "option" => "alt",
+        "logo" | "super" | "meta" | "cmd" | "command" | "win" | "windows" => "logo",
+        other => bail!("unsupported modifier '{other}'"),
+    }
+    .to_owned())
 }
 
 fn linux_button(button: u32) -> Result<u32> {
@@ -211,262 +303,115 @@ fn linux_button(button: u32) -> Result<u32> {
     })
 }
 
-fn char_keysym(c: char) -> Result<u32> {
-    match c {
-        '\n' => Ok(key_name_keysym("Return")?),
-        '\t' => Ok(key_name_keysym("Tab")?),
-        _ => {
-            let keysym = unsafe { xkb::ffi::xkb_utf32_to_keysym(c as u32) };
-            if keysym == 0 {
-                bail!("character {c:?} has no keysym");
-            }
-            Ok(keysym)
+/// The target window's place in the pointer layout, read once.
+struct Frame {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    /// Pointer layout box: origin and extent.
+    space: (i32, i32, u32, u32),
+}
+
+impl Frame {
+    fn of(pid: u32, address: u64) -> Result<Self> {
+        let window = super::hyprland::window_for_address(address)
+            .context("Hyprland target no longer exists")?;
+        if window.pid != pid {
+            bail!("Hyprland target belongs to a different process");
         }
+        let space =
+            super::hyprland::pointer_space()?.context("Hyprland reports no pointer layout")?;
+        Ok(Self {
+            x: window.x as f64,
+            y: window.y as f64,
+            width: window.width as f64,
+            height: window.height as f64,
+            space,
+        })
     }
-}
 
-fn key_name_keysym(name: &str) -> Result<u32> {
-    let name = match name.to_ascii_lowercase().as_str() {
-        "enter" | "return" => "Return",
-        "esc" | "escape" => "Escape",
-        "backspace" => "BackSpace",
-        "del" | "delete" => "Delete",
-        "space" => "space",
-        "pageup" | "page_up" => "Prior",
-        "pagedown" | "page_down" => "Next",
-        "arrowup" => "Up",
-        "arrowdown" => "Down",
-        "arrowleft" => "Left",
-        "arrowright" => "Right",
-        _ => name,
-    };
-    let mut chars = name.chars();
-    if let (Some(c), None) = (chars.next(), chars.next()) {
-        return char_keysym(c);
-    }
-    let keysym = xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE).raw();
-    if keysym == 0 {
-        bail!("unknown key '{name}'");
-    }
-    Ok(keysym)
-}
-
-fn modifier(name: &str) -> Result<(&'static str, &'static str, u32)> {
-    // (keysym name, xkb modifier name, modifier mask)
-    Ok(match name.to_ascii_lowercase().as_str() {
-        "shift" => ("Shift_L", "Shift", 1),
-        "ctrl" | "control" => ("Control_L", "Control", 4),
-        "alt" | "option" => ("Alt_L", "Mod1", 8),
-        "super" | "logo" | "meta" | "cmd" | "win" => ("Super_L", "Mod4", 64),
-        other => bail!("unsupported modifier '{other}'"),
-    })
-}
-
-/// A keymap with one keycode per keysym, plus modifier keys.
-fn keymap_text(keysyms: &[u32], modifiers: &[(&str, &str)]) -> String {
-    let mut codes = String::new();
-    let mut symbols = String::new();
-    let mut code = 9;
-    for keysym in keysyms {
-        codes.push_str(&format!(" <K{code}> = {code};\n"));
-        symbols.push_str(&format!(" key <K{code}> {{ [ 0x{keysym:x} ] }};\n"));
-        code += 1;
-    }
-    for (name, xkb_modifier) in modifiers {
-        codes.push_str(&format!(" <K{code}> = {code};\n"));
-        symbols.push_str(&format!(" key <K{code}> {{ [ {name} ] }};\n"));
-        symbols.push_str(&format!(" modifier_map {xkb_modifier} {{ <K{code}> }};\n"));
-        code += 1;
-    }
-    format!(
-        "xkb_keymap {{\nxkb_keycodes \"cua\" {{\n minimum = 8;\n maximum = {max};\n{codes}}};\n\
-         xkb_types \"cua\" {{ include \"complete\" }};\n\
-         xkb_compatibility \"cua\" {{ include \"complete\" }};\n\
-         xkb_symbols \"cua\" {{\n{symbols}}};\n}};\n",
-        max = (code - 1).max(9),
-    )
-}
-
-fn memfd(text: &str) -> Result<File> {
-    let name = CString::new("cua-driver-hyprland-keymap")?;
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(text.as_bytes())?;
-    file.write_all(&[0])?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
-}
-
-struct Keyboard {
-    proxy: ZwpVirtualKeyboardV1,
-    keysyms: Vec<u32>,
-}
-
-impl Keyboard {
-    /// Evdev keycode (xkb keycode - 8) of `keysym` in this keymap.
-    fn keycode(&self, keysym: u32) -> u32 {
-        let index = self.keysyms.iter().position(|k| *k == keysym).unwrap_or(0);
-        index as u32 + 1
+    /// Window-local logical `(x, y)` as a point in the layout box, refusing
+    /// points outside the window.
+    fn point(&self, x: f64, y: f64) -> Result<(f64, f64)> {
+        if !(0.0..self.width).contains(&x) || !(0.0..self.height).contains(&y) {
+            bail!(
+                "point ({x:.1}, {y:.1}) is outside the {}x{} window",
+                self.width,
+                self.height
+            );
+        }
+        let (bx, by, _, _) = self.space;
+        Ok((self.x + x - bx as f64, self.y + y - by as f64))
     }
 }
 
 #[derive(Default)]
 struct State {
     seats: super::primary_seat::Seats<WlSeat>,
-    keyboards: Option<ZwpVirtualKeyboardManagerV1>,
-    pointers: Option<ZwlrVirtualPointerManagerV1>,
+    manager: Option<ZwlrVirtualPointerManagerV1>,
 }
 
-struct Devices {
+struct Pointer {
+    connection: Connection,
     queue: EventQueue<State>,
     state: State,
-    seat: WlSeat,
-    pointer: Option<ZwlrVirtualPointerV1>,
+    device: ZwlrVirtualPointerV1,
+    extent: (u32, u32),
 }
 
-impl Devices {
+impl Pointer {
     fn connect() -> Result<Self> {
-        let conn = Connection::connect_to_env()?;
-        let mut queue = conn.new_event_queue::<State>();
-        let qh = queue.handle();
-        conn.display().get_registry(&qh, ());
+        let connection = Connection::from_socket(super::hyprland::attested_wayland_socket()?)
+            .context("connect to Hyprland's Wayland display")?;
+        let mut queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        connection.display().get_registry(&handle, ());
         let mut state = State::default();
-        queue.roundtrip(&mut state)?;
-        queue.roundtrip(&mut state)?;
+        let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+        super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
+        super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
         let seat = state
             .seats
             .selected()
-            .context("compositor exposes no wl_seat")?;
+            .context("Hyprland exposes no wl_seat")?;
+        let manager = state
+            .manager
+            .clone()
+            .context("Hyprland exposes no zwlr_virtual_pointer_manager_v1")?;
+        let device = manager.create_virtual_pointer(Some(&seat), &handle, ());
+        let (_, _, width, height) =
+            super::hyprland::pointer_space()?.context("Hyprland reports no pointer layout")?;
         Ok(Self {
+            connection,
             queue,
             state,
-            seat,
-            pointer: None,
+            device,
+            extent: (width, height),
         })
     }
 
     fn roundtrip(&mut self) -> Result<()> {
-        self.queue.roundtrip(&mut self.state)?;
-        Ok(())
+        let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+        super::bounded_roundtrip(&self.connection, &mut self.queue, &mut self.state, deadline)
     }
 
-    fn keyboard(&mut self, keysyms: &[u32]) -> Result<Keyboard> {
-        self.keyboard_with(keysyms, &[])
-    }
-
-    fn keyboard_with(&mut self, keysyms: &[u32], modifiers: &[(&str, &str)]) -> Result<Keyboard> {
-        let mut unique: Vec<u32> = Vec::new();
-        for keysym in keysyms {
-            if !unique.contains(keysym) {
-                unique.push(*keysym);
-            }
-        }
-        let manager = self
-            .state
-            .keyboards
-            .clone()
-            .context("compositor exposes no zwp_virtual_keyboard_manager_v1")?;
-        let qh = self.queue.handle();
-        let proxy = manager.create_virtual_keyboard(&self.seat, &qh, ());
-        let text = keymap_text(&unique, modifiers);
-        let file = memfd(&text)?;
-        proxy.keymap(1, file.as_fd(), text.len() as u32 + 1);
-        self.roundtrip()?;
-        std::thread::sleep(KEYBOARD_SETTLE);
-        Ok(Keyboard {
-            proxy,
-            keysyms: unique,
-        })
-    }
-
-    fn raw_key(&mut self, keyboard: &ZwpVirtualKeyboardV1, keycode: u32, state: u32) -> Result<()> {
-        keyboard.key(super::event_time_ms(), keycode, state);
-        self.roundtrip()?;
-        crate::interaction::pause(Duration::from_millis(2));
-        Ok(())
-    }
-
-    fn type_keysyms(&mut self, keyboard: &Keyboard, keysyms: &[u32]) -> Result<()> {
-        for keysym in keysyms {
-            let keycode = keyboard.keycode(*keysym);
-            self.raw_key(&keyboard.proxy, keycode, KEY_PRESSED)?;
-            self.raw_key(&keyboard.proxy, keycode, KEY_RELEASED)?;
-        }
-        Ok(())
-    }
-
-    fn key(&mut self, key: &str, modifiers: &[String]) -> Result<()> {
-        let keysym = key_name_keysym(key)?;
-        let mods = modifiers
-            .iter()
-            .map(|m| modifier(m))
-            .collect::<Result<Vec<_>>>()?;
-        let pairs: Vec<(&str, &str)> = mods
-            .iter()
-            .map(|(name, xkb_mod, _)| (*name, *xkb_mod))
-            .collect();
-        let keyboard = self.keyboard_with(&[keysym], &pairs)?;
-        // Modifier keycodes follow the single key in the keymap.
-        let mut mask = 0;
-        for (index, (_, _, bit)) in mods.iter().enumerate() {
-            self.raw_key(&keyboard.proxy, 2 + index as u32, KEY_PRESSED)?;
-            mask |= bit;
-            keyboard.proxy.modifiers(mask, 0, 0, 0);
-        }
-        self.raw_key(&keyboard.proxy, 1, KEY_PRESSED)?;
-        self.raw_key(&keyboard.proxy, 1, KEY_RELEASED)?;
-        for (index, (_, _, bit)) in mods.iter().enumerate().rev() {
-            self.raw_key(&keyboard.proxy, 2 + index as u32, KEY_RELEASED)?;
-            mask &= !bit;
-            keyboard.proxy.modifiers(mask, 0, 0, 0);
-        }
-        keyboard.proxy.destroy();
-        self.roundtrip()
-    }
-
-    fn pointer(&mut self) -> Result<ZwlrVirtualPointerV1> {
-        if let Some(pointer) = &self.pointer {
-            return Ok(pointer.clone());
-        }
-        let manager = self
-            .state
-            .pointers
-            .clone()
-            .context("compositor exposes no zwlr_virtual_pointer_manager_v1")?;
-        let qh = self.queue.handle();
-        let pointer = manager.create_virtual_pointer(Some(&self.seat), &qh, ());
-        self.pointer = Some(pointer.clone());
-        Ok(pointer)
-    }
-
-    /// Move to window-local logical `(x, y)` of the window at `address`.
-    fn move_local(&mut self, address: u64, x: f64, y: f64) -> Result<()> {
-        let window = super::hyprland::window_for_address(address)
-            .context("Hyprland target no longer exists")?;
-        let (gx, gy) = (window.x as f64 + x, window.y as f64 + y);
-        let (bx, by, bw, bh) =
-            super::hyprland::pointer_space()?.context("Hyprland reports no pointer layout")?;
-        let px = (gx - bx as f64).clamp(0.0, bw as f64 - 1.0);
-        let py = (gy - by as f64).clamp(0.0, bh as f64 - 1.0);
-        let pointer = self.pointer()?;
-        pointer.motion_absolute(
+    fn move_to(&mut self, (x, y): (f64, f64)) -> Result<()> {
+        let (width, height) = self.extent;
+        self.device.motion_absolute(
             super::event_time_ms(),
-            px.round() as u32,
-            py.round() as u32,
-            bw,
-            bh,
+            x.round() as u32,
+            y.round() as u32,
+            width,
+            height,
         );
-        pointer.frame();
+        self.device.frame();
         self.roundtrip()
     }
 
     fn button(&mut self, button: u32, state: ButtonState) -> Result<()> {
-        let pointer = self.pointer()?;
-        pointer.button(super::event_time_ms(), button, state);
-        pointer.frame();
+        self.device.button(super::event_time_ms(), button, state);
+        self.device.frame();
         self.roundtrip()?;
         crate::interaction::pause(Duration::from_millis(15));
         Ok(())
@@ -480,11 +425,11 @@ impl Devices {
             "right" => (Axis::HorizontalScroll, 1),
             other => bail!("unsupported scroll direction '{other}'"),
         };
-        let pointer = self.pointer()?;
         for _ in 0..amount.max(1) {
-            pointer.axis_source(AxisSource::Wheel);
-            pointer.axis_discrete(super::event_time_ms(), axis, 15.0 * sign as f64, sign);
-            pointer.frame();
+            self.device.axis_source(AxisSource::Wheel);
+            self.device
+                .axis_discrete(super::event_time_ms(), axis, 15.0 * f64::from(sign), sign);
+            self.device.frame();
             self.roundtrip()?;
             crate::interaction::pause(Duration::from_millis(10));
         }
@@ -492,12 +437,10 @@ impl Devices {
     }
 }
 
-impl Drop for Devices {
+impl Drop for Pointer {
     fn drop(&mut self) {
-        if let Some(pointer) = self.pointer.take() {
-            pointer.destroy();
-            let _ = self.queue.roundtrip(&mut self.state);
-        }
+        self.device.destroy();
+        let _ = self.roundtrip();
     }
 }
 
@@ -518,10 +461,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         {
             if interface == WlSeat::interface().name {
                 state.seats.add(registry.bind(name, version.min(7), qh, ()));
-            } else if interface == ZwpVirtualKeyboardManagerV1::interface().name {
-                state.keyboards = Some(registry.bind(name, version.min(1), qh, ()));
             } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
-                state.pointers = Some(registry.bind(name, version.min(2), qh, ()));
+                state.manager = Some(registry.bind(name, version.min(2), qh, ()));
             }
         }
     }
@@ -542,42 +483,62 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
-wayland_client::delegate_noop!(State: ignore ZwpVirtualKeyboardManagerV1);
-wayland_client::delegate_noop!(State: ignore ZwpVirtualKeyboardV1);
 wayland_client::delegate_noop!(State: ignore ZwlrVirtualPointerManagerV1);
 wayland_client::delegate_noop!(State: ignore ZwlrVirtualPointerV1);
+wayland_client::delegate_dispatch!(State: [wayland_client::protocol::wl_callback::WlCallback: super::Answered] => super::Answered);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn keymap_lists_each_keysym_and_modifier_once() {
-        let text = keymap_text(&[0xfc, 0x20ac], &[("Control_L", "Control")]);
-        assert!(text.contains("<K9> = 9;"));
-        assert!(text.contains("key <K9> { [ 0xfc ] };"));
-        assert!(text.contains("key <K10> { [ 0x20ac ] };"));
-        assert!(text.contains("modifier_map Control { <K11> };"));
-        assert!(text.contains("maximum = 11;"));
+    fn frame() -> Frame {
+        Frame {
+            x: 100.0,
+            y: 50.0,
+            width: 200.0,
+            height: 100.0,
+            space: (-20, 0, 3000, 1080),
+        }
     }
 
-    /// Run against any wlroots compositor whose focused window has a text
-    /// field: `WAYLAND_DISPLAY=... cargo test ... -- --ignored live_keyboard`.
+    #[test]
+    fn points_map_into_the_layout_box() {
+        assert_eq!(frame().point(10.0, 20.0).unwrap(), (130.0, 70.0));
+    }
+
+    #[test]
+    fn points_outside_the_window_are_refused() {
+        assert!(frame().point(200.0, 10.0).is_err());
+        assert!(frame().point(-1.0, 10.0).is_err());
+        assert!(frame().point(10.0, 100.0).is_err());
+    }
+
+    /// Any wlroots compositor, trusting that its focused window is the target.
+    struct Focused;
+
+    impl Compositor for Focused {
+        const NAME: &'static str = "test compositor";
+        fn wayland_socket() -> Result<std::os::unix::net::UnixStream> {
+            super::super::compositor_peer::wayland_socket_with_timeout(ROUNDTRIP_TIMEOUT)
+        }
+        fn keyboard_focus() -> Result<Option<u64>> {
+            Ok(Some(1))
+        }
+        fn keyboard_layout() -> Result<u32> {
+            Ok(0)
+        }
+    }
+
+    /// Run against a wlroots compositor with a real keyboard layout whose
+    /// focused window has a text field:
+    /// `WAYLAND_DISPLAY=... cargo test ... -- --ignored live_session`.
+    /// "/" and "!" open the strings: on evdev code 1 Chromium drops them.
     #[test]
     #[ignore = "needs a wlroots compositor with a focused text field"]
-    fn live_keyboard_types_text_and_chords() {
-        let mut devices = Devices::connect().unwrap();
-        let type_text = |devices: &mut Devices, text: &str| {
-            let keysyms: Vec<u32> = text.chars().map(|c| char_keysym(c).unwrap()).collect();
-            let keyboard = devices.keyboard(&keysyms).unwrap();
-            devices.type_keysyms(&keyboard, &keysyms).unwrap();
-            keyboard.proxy.destroy();
-        };
-        type_text(&mut devices, "Zürich Äpfel yz €@ 123");
-        devices.key("Return", &[]).unwrap();
-        devices.key("a", &["ctrl".to_owned()]).unwrap();
-        type_text(&mut devices, "Ende");
-        devices.key("enter", &[]).unwrap();
+    fn live_session_types_text_and_chords() {
+        type_text_on::<Focused>(Some(1), "/help Zürich Äpfel yz €@ 123\n").unwrap();
+        press_on::<Focused>(Some(1), &["ctrl".to_owned()], "a").unwrap();
+        type_text_on::<Focused>(Some(1), "!Ende\n").unwrap();
     }
 
     #[test]
@@ -585,5 +546,20 @@ mod tests {
         assert_eq!(linux_button(1).unwrap(), BTN_LEFT);
         assert_eq!(linux_button(3).unwrap(), BTN_RIGHT);
         assert!(linux_button(9).is_err());
+    }
+
+    #[test]
+    fn modifiers_normalise_to_keyboard_session_names() {
+        assert_eq!(modifier("Control").unwrap(), "ctrl");
+        assert_eq!(modifier("super").unwrap(), "logo");
+        assert!(modifier("hyper").is_err());
+    }
+
+    #[test]
+    fn keyboard_errors_after_output_are_partial() {
+        let partial = keyboard_error(anyhow::anyhow!("type_text stopped after 2 of 5 characters"));
+        assert_eq!(partial["code"], "foreground_partial_unknown");
+        let refused = keyboard_error(anyhow::anyhow!("foreground_unavailable: no window"));
+        assert_eq!(refused["code"], "foreground_unavailable");
     }
 }

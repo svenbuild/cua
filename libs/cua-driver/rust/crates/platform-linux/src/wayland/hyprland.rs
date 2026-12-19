@@ -838,6 +838,43 @@ pub fn focus_window(address: u64) -> Result<()> {
     bail!("Hyprland refused to focus {target}")
 }
 
+/// The window Hyprland sends keyboard input to, or `None` while none has it
+/// or the session is locked. Fails when the lock state cannot be read, so a
+/// lock screen is never mistaken for the old focused window.
+pub fn keyboard_focus() -> Result<Option<u64>> {
+    if session_locked()? {
+        return Ok(None);
+    }
+    let active: serde_json::Value = query("j/activewindow")?;
+    Ok(active
+        .get("address")
+        .and_then(|value| value.as_str())
+        .and_then(|address| u64::from_str_radix(address.trim_start_matches("0x"), 16).ok()))
+}
+
+/// The active layout index of Hyprland's main keyboard: the xkb group keys
+/// go out in.
+pub fn keyboard_layout() -> Result<u32> {
+    let devices: serde_json::Value = query("j/devices")?;
+    devices["keyboards"]
+        .as_array()
+        .and_then(|keyboards| keyboards.iter().find(|keyboard| keyboard["main"] == true))
+        .and_then(|keyboard| keyboard["active_layout_index"].as_u64())
+        .and_then(|index| u32::try_from(index).ok())
+        .context("Hyprland reports no main keyboard layout")
+}
+
+/// A Wayland socket to the same Hyprland process the IPC socket names.
+pub(super) fn attested_wayland_socket() -> Result<std::os::unix::net::UnixStream> {
+    let socket =
+        super::compositor_peer::wayland_socket_with_timeout(action_capped(QUERY_TIMEOUT)?)?;
+    let ipc = ipc_connection()?;
+    if peer_pid(ipc.as_raw_fd())? != peer_pid(socket.as_raw_fd())? {
+        bail!("Hyprland IPC and WAYLAND_DISPLAY name different compositor processes");
+    }
+    Ok(socket)
+}
+
 /// Whether any output is in DPMS standby. The plugin refuses all isolated
 /// and foreground input then (`session_unavailable`), by design.
 pub fn any_output_asleep() -> Result<bool> {
