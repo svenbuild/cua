@@ -184,6 +184,10 @@ impl ActionCancellation {
         (CancelOnDrop(cancellation.clone()), cancellation)
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         if self.0.load(Ordering::Acquire) {
             return Err(ActionCancelled.into());

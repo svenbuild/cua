@@ -19,6 +19,8 @@
 //! Opt-in: `CUA_DRIVER_RS_HYPRLAND_VIRTUAL_INPUT=1`, used only while the
 //! plugin's input sockets are absent.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -32,7 +34,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use super::hyprland_input::{Action, ActionCancellation};
-use super::niri::keyboard::{press_on, type_text_on, Compositor};
+use super::niri::keyboard::{call_budget, press_on, type_text_on, Compositor};
+use crate::input::foreground::{error_code, CODE_UNAVAILABLE};
 
 pub const ENV: &str = "CUA_DRIVER_RS_HYPRLAND_VIRTUAL_INPUT";
 
@@ -41,6 +44,10 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(600);
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Budget of a pointer call before its own gesture time.
+const POINTER_BUDGET: Duration = Duration::from_secs(10);
+/// Time a call keeps after its keyboard session's deadline to report.
+const REPORT_MARGIN: Duration = Duration::from_secs(2);
 
 /// Whether this fallback handles foreground input right now.
 pub fn enabled() -> bool {
@@ -100,6 +107,17 @@ pub(crate) fn execute(
     if let Err(error) = preflight(pid, address) {
         return Ok(refusal(format!("{error:#}; nothing was sent")));
     }
+    let gestures: u64 = actions
+        .iter()
+        .map(|action| match action {
+            Action::Drag { duration_ms, .. } => *duration_ms,
+            _ => 0,
+        })
+        .sum();
+    let _action = BoundAction::new(
+        POINTER_BUDGET + Duration::from_millis(gestures),
+        cancellation,
+    );
     let mut pointer = None;
     for (done, action) in actions.iter().enumerate() {
         if let Err(error) = cancellation.check().and_then(|()| ready(pid, address)) {
@@ -109,10 +127,13 @@ pub(crate) fn execute(
             });
         }
         if let Err(error) = run(action, pid, address, &mut pointer, &mut started) {
-            return Ok(partial(
-                done,
-                format!("action {} may have gone out: {error:#}", done + 1),
-            ));
+            return Ok(match (done, error_code(&error)) {
+                (0, Some(_)) => refusal(format!("{error:#}")),
+                _ => partial(
+                    done,
+                    format!("action {} may have gone out: {error:#}", done + 1),
+                ),
+            });
         }
     }
     if let Some(started) = started.take() {
@@ -131,19 +152,79 @@ pub(crate) fn execute_text(
     if let Err(error) = preflight(pid, address).and_then(|()| cancellation.check()) {
         return Ok(refusal(format!("{error:#}; nothing was typed")));
     }
+    let budget = call_budget(text.chars().count()) + REPORT_MARGIN;
+    let _action = BoundAction::new(budget, cancellation);
     Ok(match type_text_on::<Hyprland>(Some(address), text) {
         Ok(()) => json!({"ok": true, "route": "hyprland_virtual"}),
         Err(error) => keyboard_error(error),
     })
 }
 
-/// A keyboard session error: a refusal when nothing went out, else partial.
+/// A keyboard session error: a refusal when it carries the code that means
+/// nothing went out (the keyboard session's own rule), else partial.
 fn keyboard_error(error: anyhow::Error) -> Value {
     let detail = format!("{error:#}");
-    if detail.starts_with("type_text stopped after") || detail.contains("may have gone out") {
-        partial(0, detail)
-    } else {
+    if error_code(&error).is_some() {
         refusal(detail)
+    } else {
+        partial(typed_count(&detail), detail)
+    }
+}
+
+/// The characters a keyboard session error says went out.
+fn typed_count(detail: &str) -> usize {
+    ["type_text stopped after ", "typed all "]
+        .iter()
+        .find_map(|prefix| detail.strip_prefix(prefix))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+/// An error raised before anything was sent.
+fn unsent(detail: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{CODE_UNAVAILABLE}: {detail}")
+}
+
+/// An input action bound to this thread for `budget`, abandoned once the
+/// call's cancellation fires: the keyboard session and pointer sends stop
+/// with the call instead of typing on after it.
+struct BoundAction {
+    _bound: crate::input::action::Bound,
+    done: Arc<AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BoundAction {
+    fn new(budget: Duration, cancellation: &ActionCancellation) -> Self {
+        let action = crate::input::action::Action::new(budget);
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (action, done, cancellation) = (action.clone(), done.clone(), cancellation.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    if cancellation.is_cancelled() {
+                        action.abandon();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        Self {
+            _bound: crate::input::action::bind(action),
+            done,
+            watcher: Some(watcher),
+        }
+    }
+}
+
+impl Drop for BoundAction {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
     }
 }
 
@@ -160,10 +241,11 @@ fn run(
             let modifiers = modifiers
                 .iter()
                 .map(|m| modifier(m))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>>>()
+                .map_err(unsent)?;
             press_on::<Hyprland>(Some(address), &modifiers, &super::chord_keysym(key))
         }
-        Action::TextKey { .. } => bail!("text goes through execute_text"),
+        Action::TextKey { .. } => Err(unsent("text goes through execute_text")),
         Action::Click {
             x,
             y,
@@ -171,12 +253,17 @@ fn run(
             count,
         } => {
             let frame = Frame::of(pid, address)?;
-            let button = linux_button(*button)?;
+            let point = frame.point(*x, *y)?;
+            let button = linux_button(*button).map_err(unsent)?;
             let pointer = pointer(slot)?;
-            pointer.move_to(frame.point(*x, *y)?)?;
-            for _ in 0..(*count).max(1) {
-                pointer.button(button, ButtonState::Pressed)?;
-                pointer.button(button, ButtonState::Released)?;
+            pointer.move_to(point)?;
+            for press in 0..(*count).max(1) {
+                if press > 0 {
+                    ready(pid, address)?;
+                }
+                let pressed = pointer.button(button, ButtonState::Pressed);
+                let released = pointer.button(button, ButtonState::Released);
+                pressed.and(released)?;
             }
             Ok(())
         }
@@ -206,11 +293,14 @@ fn run(
             let (start, end) = (frame.point(from.0, from.1)?, frame.point(to.0, to.1)?);
             let pointer = pointer(slot)?;
             pointer.move_to(start)?;
-            pointer.button(BTN_LEFT, ButtonState::Pressed)?;
-            if let Some(started) = started.take() {
-                let _ = started.send(());
-            }
-            let moved = drag_path(pointer, start, end, *duration_ms);
+            let moved = pointer
+                .button(BTN_LEFT, ButtonState::Pressed)
+                .and_then(|()| {
+                    if let Some(started) = started.take() {
+                        let _ = started.send(());
+                    }
+                    drag_path(pointer, start, end, *duration_ms)
+                });
             let released = pointer.button(BTN_LEFT, ButtonState::Released);
             moved.and(released)
         }
@@ -220,7 +310,7 @@ fn run(
 /// The call's virtual pointer, made on first use.
 fn pointer(slot: &mut Option<Pointer>) -> Result<&mut Pointer> {
     if slot.is_none() {
-        *slot = Some(Pointer::connect()?);
+        *slot = Some(Pointer::connect().map_err(unsent)?);
     }
     Ok(slot.as_mut().expect("pointer was just connected"))
 }
@@ -246,27 +336,34 @@ fn drag_path(
 /// Focus the target unless it has focus, then prove it does. A lock or a
 /// sleeping output refuses at once: focusing cannot change either.
 fn preflight(pid: u32, address: u64) -> Result<()> {
-    available()?;
-    if ready(pid, address).is_ok() {
+    // Focus only a target proven to be `pid`'s and merely unfocused: any
+    // other failed check refuses as it is.
+    if focused(pid, address)? {
         return Ok(());
     }
     super::hyprland::focus_window(address)?;
     let deadline = Instant::now() + FOCUS_TIMEOUT;
-    loop {
-        match ready(pid, address) {
-            Ok(()) => return Ok(()),
-            Err(error) if Instant::now() > deadline => return Err(error),
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+    while !focused(pid, address)? {
+        if Instant::now() > deadline {
+            bail!("Hyprland did not give the target window keyboard focus");
         }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    Ok(())
 }
 
-/// The session is unlocked, every output is awake and the target has
-/// keyboard focus. Fails closed when any of it cannot be read.
-fn ready(pid: u32, address: u64) -> Result<()> {
+/// Whether the target has keyboard focus in an unlocked, awake session.
+/// Fails when the session is locked or asleep, the window is gone or not
+/// `pid`'s, or any of it cannot be read.
+fn focused(pid: u32, address: u64) -> Result<bool> {
     available()?;
-    if !super::hyprland::target_is_active(address, Some(pid))? {
-        bail!("the target window does not have keyboard focus (a layer may hold the keyboard)");
+    super::hyprland::target_is_active(address, Some(pid))
+}
+
+/// [`focused`], failing when the target lost focus.
+fn ready(pid: u32, address: u64) -> Result<()> {
+    if !focused(pid, address)? {
+        bail!("the target window lost keyboard focus");
     }
     Ok(())
 }
@@ -316,12 +413,13 @@ struct Frame {
 impl Frame {
     fn of(pid: u32, address: u64) -> Result<Self> {
         let window = super::hyprland::window_for_address(address)
-            .context("Hyprland target no longer exists")?;
+            .ok_or_else(|| unsent("Hyprland target no longer exists"))?;
         if window.pid != pid {
-            bail!("Hyprland target belongs to a different process");
+            return Err(unsent("Hyprland target belongs to a different process"));
         }
-        let space =
-            super::hyprland::pointer_space()?.context("Hyprland reports no pointer layout")?;
+        let space = super::hyprland::pointer_space()
+            .map_err(unsent)?
+            .ok_or_else(|| unsent("Hyprland reports no pointer layout"))?;
         Ok(Self {
             x: window.x as f64,
             y: window.y as f64,
@@ -331,18 +429,26 @@ impl Frame {
         })
     }
 
-    /// Window-local logical `(x, y)` as a point in the layout box, refusing
-    /// points outside the window.
+    /// Window-local logical `(x, y)` as a whole-pixel point in the layout
+    /// box, refusing points that round outside the window or the box.
     fn point(&self, x: f64, y: f64) -> Result<(f64, f64)> {
-        if !(0.0..self.width).contains(&x) || !(0.0..self.height).contains(&y) {
-            bail!(
+        let (bx, by, bw, bh) = self.space;
+        let (px, py) = (
+            (self.x + x - f64::from(bx)).round(),
+            (self.y + y - f64::from(by)).round(),
+        );
+        let (lx, ly) = (px + f64::from(bx) - self.x, py + f64::from(by) - self.y);
+        if !(0.0..self.width).contains(&lx)
+            || !(0.0..self.height).contains(&ly)
+            || !(0.0..f64::from(bw)).contains(&px)
+            || !(0.0..f64::from(bh)).contains(&py)
+        {
+            return Err(unsent(format!(
                 "point ({x:.1}, {y:.1}) is outside the {}x{} window",
-                self.width,
-                self.height
-            );
+                self.width, self.height
+            )));
         }
-        let (bx, by, _, _) = self.space;
-        Ok((self.x + x - bx as f64, self.y + y - by as f64))
+        Ok((px, py))
     }
 }
 
@@ -358,6 +464,8 @@ struct Pointer {
     state: State,
     device: ZwlrVirtualPointerV1,
     extent: (u32, u32),
+    /// Buttons pressed and not yet released, released on drop.
+    held: Vec<u32>,
 }
 
 impl Pointer {
@@ -388,6 +496,7 @@ impl Pointer {
             state,
             device,
             extent: (width, height),
+            held: Vec::new(),
         })
     }
 
@@ -398,20 +507,33 @@ impl Pointer {
 
     fn move_to(&mut self, (x, y): (f64, f64)) -> Result<()> {
         let (width, height) = self.extent;
-        self.device.motion_absolute(
-            super::event_time_ms(),
-            x.round() as u32,
-            y.round() as u32,
-            width,
-            height,
-        );
-        self.device.frame();
+        let device = &self.device;
+        crate::input::action::admit(|| {
+            device.motion_absolute(super::event_time_ms(), x as u32, y as u32, width, height);
+            device.frame();
+        })?;
         self.roundtrip()
     }
 
+    /// Press or release `button`. A press goes out only while the call is
+    /// live; a release always does, and a press counts as held from the
+    /// moment it is attempted.
     fn button(&mut self, button: u32, state: ButtonState) -> Result<()> {
-        self.device.button(super::event_time_ms(), button, state);
-        self.device.frame();
+        let device = &self.device;
+        let send = || {
+            device.button(super::event_time_ms(), button, state);
+            device.frame();
+        };
+        if state == ButtonState::Pressed {
+            let held = &mut self.held;
+            crate::input::action::admit(|| {
+                held.push(button);
+                send();
+            })?;
+        } else {
+            send();
+            self.held.retain(|held| *held != button);
+        }
         self.roundtrip()?;
         crate::interaction::pause(Duration::from_millis(15));
         Ok(())
@@ -426,10 +548,12 @@ impl Pointer {
             other => bail!("unsupported scroll direction '{other}'"),
         };
         for _ in 0..amount.max(1) {
-            self.device.axis_source(AxisSource::Wheel);
-            self.device
-                .axis_discrete(super::event_time_ms(), axis, 15.0 * f64::from(sign), sign);
-            self.device.frame();
+            let device = &self.device;
+            crate::input::action::admit(|| {
+                device.axis_source(AxisSource::Wheel);
+                device.axis_discrete(super::event_time_ms(), axis, 15.0 * f64::from(sign), sign);
+                device.frame();
+            })?;
             self.roundtrip()?;
             crate::interaction::pause(Duration::from_millis(10));
         }
@@ -439,6 +563,11 @@ impl Pointer {
 
 impl Drop for Pointer {
     fn drop(&mut self) {
+        for button in std::mem::take(&mut self.held) {
+            self.device
+                .button(super::event_time_ms(), button, ButtonState::Released);
+            self.device.frame();
+        }
         self.device.destroy();
         let _ = self.roundtrip();
     }
@@ -504,6 +633,7 @@ mod tests {
     #[test]
     fn points_map_into_the_layout_box() {
         assert_eq!(frame().point(10.0, 20.0).unwrap(), (130.0, 70.0));
+        assert_eq!(frame().point(10.4, 20.6).unwrap(), (130.0, 71.0));
     }
 
     #[test]
@@ -511,6 +641,8 @@ mod tests {
         assert!(frame().point(200.0, 10.0).is_err());
         assert!(frame().point(-1.0, 10.0).is_err());
         assert!(frame().point(10.0, 100.0).is_err());
+        // 199.8 rounds onto the window's right edge, which is outside it.
+        assert!(frame().point(199.8, 10.0).is_err());
     }
 
     /// Any wlroots compositor, trusting that its focused window is the target.
@@ -559,6 +691,12 @@ mod tests {
     fn keyboard_errors_after_output_are_partial() {
         let partial = keyboard_error(anyhow::anyhow!("type_text stopped after 2 of 5 characters"));
         assert_eq!(partial["code"], "foreground_partial_unknown");
+        assert_eq!(partial["delivery"]["delivered_count"], 2);
+        let restored = keyboard_error(anyhow::anyhow!(
+            "typed all 5 characters, but could not put the compositor's keymap back"
+        ));
+        assert_eq!(restored["code"], "foreground_partial_unknown");
+        assert_eq!(restored["delivery"]["delivered_count"], 5);
         let refused = keyboard_error(anyhow::anyhow!("foreground_unavailable: no window"));
         assert_eq!(refused["code"], "foreground_unavailable");
     }

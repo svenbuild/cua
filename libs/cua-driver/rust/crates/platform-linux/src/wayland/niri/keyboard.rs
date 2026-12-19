@@ -640,7 +640,7 @@ struct State {
     error: Option<String>,
 }
 
-/// A virtual keyboard on the attested niri, holding the compositor's keymap.
+/// A virtual keyboard on the attested compositor, holding its keymap.
 struct Keyboard {
     connection: Connection,
     queue: EventQueue<State>,
