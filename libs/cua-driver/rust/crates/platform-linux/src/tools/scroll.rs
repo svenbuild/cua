@@ -76,7 +76,7 @@ async fn foreground_hyprland_scroll(
     xid: u64,
     actions: Vec<crate::wayland::hyprland_input::Action>,
 ) -> ToolResult {
-    if !crate::wayland::hyprland_input::enabled() {
+    if !crate::wayland::hyprland_input::foreground_available() {
         return foreground_hyprland_refusal("production Hyprland input plugin is unavailable");
     }
     let owner = named_session_cursor_key(args);

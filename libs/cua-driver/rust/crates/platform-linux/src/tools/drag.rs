@@ -410,7 +410,7 @@ impl Tool for DragTool {
                     "foreground drag supports only an unmodified left button",
                 );
             }
-            if !crate::wayland::hyprland_input::enabled() {
+            if !crate::wayland::hyprland_input::foreground_available() {
                 return foreground_hyprland_refusal(
                     "production Hyprland input plugin is unavailable",
                 );

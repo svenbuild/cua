@@ -3661,7 +3661,7 @@ pub(crate) async fn foreground_hyprland_action(
     xid: u64,
     action: crate::wayland::hyprland_input::Action,
 ) -> ToolResult {
-    if !crate::wayland::hyprland_input::enabled() {
+    if !crate::wayland::hyprland_input::foreground_available() {
         return foreground_hyprland_refusal("production Hyprland input plugin is unavailable");
     }
     let owner = named_session_cursor_key(args);
@@ -3716,7 +3716,7 @@ pub(crate) async fn focus_hyprland_foreground(
     element: Option<crate::atspi::TokenElement>,
     pixel: Option<(f64, f64)>,
 ) -> Result<(), ToolResult> {
-    if !crate::wayland::hyprland_input::enabled() {
+    if !crate::wayland::hyprland_input::foreground_available() {
         return Err(foreground_hyprland_refusal(
             "production Hyprland input plugin is unavailable",
         ));

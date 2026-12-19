@@ -285,6 +285,12 @@ pub fn enabled() -> bool {
             }))
 }
 
+/// Whether foreground input has a route: the plugin, or the opt-in
+/// virtual-device fallback in [`super::hyprland_virtual`].
+pub fn foreground_available() -> bool {
+    enabled() || super::hyprland_virtual::enabled()
+}
+
 /// Whether background (isolated seat) input can reach window `address` of
 /// `pid`, the check a background session makes when it opens. `Err` carries
 /// the refusal reason (`client_xwayland`, ...). Per-action checks, such as a
@@ -1228,6 +1234,10 @@ fn execute_text_routed(
     cancellation: ActionCancellation,
     route: DeliveryRoute,
 ) -> Result<Value> {
+    if route == DeliveryRoute::Foreground && super::hyprland_virtual::enabled() {
+        cancellation.check()?;
+        return super::hyprland_virtual::execute_text(pid, address, text);
+    }
     let actions = text_actions(text)?;
     ensure!(
         !actions.is_empty(),
@@ -1257,6 +1267,12 @@ fn execute_actions_routed(
 ) -> Result<Value> {
     let (pid, address) = target;
     cancellation.check()?;
+    if route == DeliveryRoute::Foreground && super::hyprland_virtual::enabled() {
+        if let Some(started) = started {
+            let _ = started.send(());
+        }
+        return super::hyprland_virtual::execute(pid, address, &actions);
+    }
     ensure!(enabled(), "Hyprland isolated input is unavailable");
     ensure!(
         pid > 0 && address > 0,

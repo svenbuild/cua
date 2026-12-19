@@ -22,6 +22,7 @@ pub mod hyprland;
 pub mod hyprland_capture;
 mod hyprland_compatibility;
 pub mod hyprland_input;
+pub mod hyprland_virtual;
 pub mod keyboard_route;
 pub mod kwin_access;
 pub mod kwin_capture;

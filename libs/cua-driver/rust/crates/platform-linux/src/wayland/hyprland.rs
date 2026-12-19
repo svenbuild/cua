@@ -819,6 +819,25 @@ pub fn move_cursor(x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
+/// Focus the window at `address`. Tries the legacy `focuswindow` dispatcher,
+/// then the Lua `hl.dsp.focus` form Hyprland 0.57+ uses with a Lua config.
+/// An `ok` reply does not prove focus; callers check `target_is_active`.
+pub fn focus_window(address: u64) -> Result<()> {
+    let target = format!("address:0x{address:x}");
+    let commands = [
+        format!("dispatch focuswindow {target}"),
+        format!("dispatch hl.dsp.focus({{ window = \"{target}\" }})"),
+    ];
+    for command in commands {
+        let mut ipc = ipc_connection()?;
+        let reply = read_reply(&mut ipc, command.as_bytes(), action_capped(QUERY_TIMEOUT)?)?;
+        if reply.trim_ascii() == b"ok" {
+            return Ok(());
+        }
+    }
+    bail!("Hyprland refused to focus {target}")
+}
+
 /// Whether any output is in DPMS standby. The plugin refuses all isolated
 /// and foreground input then (`session_unavailable`), by design.
 pub fn any_output_asleep() -> Result<bool> {

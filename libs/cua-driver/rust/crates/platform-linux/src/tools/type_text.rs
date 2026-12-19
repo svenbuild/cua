@@ -571,10 +571,18 @@ impl Tool for TypeTextTool {
                     }
                 }
             }
-            match crate::wayland::hyprland_input::text_actions(&text) {
-                Ok(actions) if !actions.is_empty() => {}
-                Ok(_) => return foreground_hyprland_refusal("foreground text must not be empty"),
-                Err(error) => return foreground_hyprland_refusal(error.to_string()),
+            // The virtual-device fallback types any character; only the
+            // plugin's physical-key route is limited to the canonical map.
+            if crate::wayland::hyprland_input::enabled() {
+                match crate::wayland::hyprland_input::text_actions(&text) {
+                    Ok(actions) if !actions.is_empty() => {}
+                    Ok(_) => {
+                        return foreground_hyprland_refusal("foreground text must not be empty")
+                    }
+                    Err(error) => return foreground_hyprland_refusal(error.to_string()),
+                }
+            } else if text.is_empty() {
+                return foreground_hyprland_refusal("foreground text must not be empty");
             }
             if let Err(error) =
                 focus_hyprland_foreground(&self.state, &args, pid, xid, token.clone(), px.zip(py))
