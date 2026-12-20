@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::impl_::{
-    focus_by_pixel, focus_cached_element_for_foreground, position_keyboard_cursor, ToolState,
+    click_for_focus, focus_by_pixel, focus_cached_element_for_foreground, position_keyboard_cursor,
+    ToolState,
 };
 
 // ── hotkey ────────────────────────────────────────────────────────────────────
@@ -233,6 +234,8 @@ impl Tool for HotkeyTool {
         // (e.g. Ctrl+V into a Chromium input). A background pixel focus does not
         // make Chromium's modifier PostMessage path reliable, so it still goes
         // through the capability guard below; foreground remains explicit.
+        // A foreground pixel focus click happens inside the key transaction.
+        let mut focus_point = None;
         let px_focus = {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
@@ -246,7 +249,7 @@ impl Tool for HotkeyTool {
                     .get("from_zoom")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if let Err(e) = focus_by_pixel(
+                match focus_by_pixel(
                     &self.state,
                     pid,
                     hwnd_opt,
@@ -260,7 +263,8 @@ impl Tool for HotkeyTool {
                 )
                 .await
                 {
-                    return e;
+                    Ok(point) => focus_point = point,
+                    Err(e) => return e,
                 }
                 true
             } else {
@@ -395,6 +399,7 @@ impl Tool for HotkeyTool {
                 let m: Vec<&str> = mods.iter().map(String::as_str).collect();
                 if use_send_input {
                     crate::input::send_key_synthesized_after_focus(hwnd, &key, &m, || {
+                        click_for_focus(hwnd, focus_point)?;
                         if let Some((idx, point)) = focus_target {
                             focus_cached_element_for_foreground(&admitted, hwnd, idx, point)?;
                         }

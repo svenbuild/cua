@@ -865,9 +865,12 @@ fn send_click_synthesized_mods_impl(
         // Retained-mode frameworks establish capture/focus on mouse-down and can
         // lose the click if the real cursor is warped away while those queued
         // messages are still being dispatched. A desktop click restores nothing.
-        if mode == ClickMode::Window {
+        if mode == ClickMode::Window
+            && !crate::input::keyboard::confirm_input_read(target, Duration::from_millis(250))
+        {
             // Cursor restoration can move a queued click. A repaint is
-            // insufficient evidence of button-up consumption on Win32.
+            // insufficient evidence of button-up consumption on Win32, so
+            // without a read confirmation keep the fixed settle.
             sleep(Duration::from_millis(120));
         }
         if !was_topmost && !activate {
@@ -913,11 +916,25 @@ fn send_click_synthesized_mods_impl(
             );
         }
         if activate {
-            let actual = GetForegroundWindow();
-            if !crate::win32::foreground_after_click_matches(
-                foreground_target.expect("foreground target captured before input"),
-                actual.0 as usize as u64,
-            ) {
+            // A confirmed read can come back while Windows is still switching
+            // the foreground (it reads 0 then), so give it the keyboard path's
+            // 250 ms to settle instead of judging the first reading.
+            let foreground_target =
+                foreground_target.expect("foreground target captured before input");
+            let matches = |hwnd: HWND| {
+                crate::win32::foreground_after_click_matches(
+                    foreground_target,
+                    hwnd.0 as usize as u64,
+                )
+            };
+            let deadline = dispatch.limit(std::time::Instant::now() + Duration::from_millis(250));
+            let actual = cua_driver_core::desktop_state::desktop()
+                .until(deadline, |_| {
+                    let actual = GetForegroundWindow();
+                    matches(actual).then_some(actual)
+                })
+                .unwrap_or_else(|| GetForegroundWindow());
+            if !matches(actual) {
                 bail!(
                     "foreground_unavailable: exact target HWND {:?} or a verified same-process \
                      post-action window was not foreground after the click \

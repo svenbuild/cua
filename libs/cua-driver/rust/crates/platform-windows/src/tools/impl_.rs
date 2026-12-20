@@ -1067,7 +1067,7 @@ pub(crate) async fn focus_by_pixel(
     session_id: Option<String>,
     from_zoom: bool,
     native_coordinates: bool,
-) -> Result<(), ToolResult> {
+) -> Result<Option<(i32, i32)>, ToolResult> {
     let click_args = focus_by_pixel_click_args(
         pid,
         window_id,
@@ -1079,6 +1079,29 @@ pub(crate) async fn focus_by_pixel(
         from_zoom,
         native_coordinates,
     );
+    // In the foreground only resolve and check the point, as a pixel click
+    // does. The caller clicks it inside its own foreground transaction, so
+    // the focus click and the keys share one activation; a separate click
+    // would hand focus back in between, and the keys would have to borrow it
+    // again.
+    if let (true, Some(hwnd)) = (foreground, window_id) {
+        let (mut px, mut py) = (x, y);
+        if from_zoom {
+            (px, py) = state
+                .zoom_context(&click_args, pid, Some(hwnd))?
+                .zoom_to_window(px, py);
+        } else if !native_coordinates {
+            let ratio = screenshot_scale(state, &click_args, pid, Some(hwnd))?;
+            px *= ratio;
+            py *= ratio;
+        }
+        let point = bitmap_to_screen(hwnd, px as i32, py as i32);
+        let key = resolve_cursor_key(&click_args);
+        if let Some(refusal) = prepare_pixel_click(pid, hwnd, &key, point, "focus click").await {
+            return Err(refusal);
+        }
+        return Ok(Some(point));
+    }
     let focus = ClickTool {
         state: state.clone(),
     }
@@ -1093,6 +1116,15 @@ pub(crate) async fn focus_by_pixel(
     }
     // Brief settle so the renderer registers focus before the keystrokes.
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    Ok(None)
+}
+
+/// The focus click a foreground keyboard transaction makes for a pixel
+/// point from [`focus_by_pixel`], inside the transaction's activation.
+pub(crate) fn click_for_focus(hwnd: u64, point: Option<(i32, i32)>) -> anyhow::Result<()> {
+    if let Some((x, y)) = point {
+        crate::input::send_click_synthesized_active_mods(hwnd, x, y, 1, "left", &[])?;
+    }
     Ok(())
 }
 

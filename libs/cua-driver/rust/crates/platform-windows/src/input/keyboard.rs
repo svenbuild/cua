@@ -917,6 +917,29 @@ fn thread_activation_processed(foreground: HWND) -> bool {
     gui_thread_active_and_focus(foreground).is_some_and(|(active, _)| active == foreground)
 }
 
+/// Whether the foreground thread, which must belong to `target`'s process,
+/// has read every input inserted so far, confirmed through the drain
+/// sentinel within `timeout`. False when it cannot be confirmed: another
+/// process is foreground, its activation is still pending (attaching then
+/// would take it over, cua#8543), or the sentinel was not read in time.
+pub(crate) fn confirm_input_read(target: HWND, timeout: Duration) -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    let same_process = |hwnd: HWND| unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid
+    };
+    if foreground.0.is_null()
+        || same_process(foreground) != same_process(target)
+        || !thread_activation_processed(foreground)
+    {
+        return false;
+    }
+    // Windows refuses to attach to some threads (UWP frame hosts); the
+    // caller then keeps its fixed settle.
+    InputQueueAttachment::attach(foreground).is_some_and(|queue| queue.wait_for_drain(timeout))
+}
+
 fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
     desktop().confirm(Dispatch::current().limit(Instant::now() + timeout), || {
         thread_activation_processed(foreground)

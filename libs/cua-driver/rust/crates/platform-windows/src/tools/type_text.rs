@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::impl_::{
-    element_target_rect, focus_by_pixel, focus_cached_element_for_foreground,
+    click_for_focus, element_target_rect, focus_by_pixel, focus_cached_element_for_foreground,
     overlay_glide_to_target, pin_overlay_above, position_keyboard_cursor, resolve_cursor_key,
     resolve_onscreen_point_with_scroll, ToolState,
 };
@@ -143,6 +143,8 @@ impl Tool for TypeTextTool {
         // UIA/WM_CHAR path can't establish on its own, then fall through to the
         // focused-window WM_CHAR path below (which lands once focused). Reuses
         // ClickTool's exact coordinate translation + delivery_mode. Mirrors macOS.
+        // A foreground pixel focus click happens inside the typing transaction.
+        let mut focus_point = None;
         let px_focus = {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
@@ -156,7 +158,7 @@ impl Tool for TypeTextTool {
                     .get("from_zoom")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if let Err(e) = focus_by_pixel(
+                match focus_by_pixel(
                     &self.state,
                     pid,
                     hwnd_opt,
@@ -170,7 +172,8 @@ impl Tool for TypeTextTool {
                 )
                 .await
                 {
-                    return e;
+                    Ok(point) => focus_point = point,
+                    Err(e) => return e,
                 }
                 true
             } else {
@@ -337,6 +340,7 @@ impl Tool for TypeTextTool {
                         &text_fg,
                         fg_delay_ms,
                         || {
+                            click_for_focus(hwnd, focus_point)?;
                             if let Some((idx, point)) = focus_target {
                                 focus_cached_element_for_foreground(
                                     &admitted,
