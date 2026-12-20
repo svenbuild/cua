@@ -232,15 +232,15 @@ fn run(
         } => {
             let frame = Frame::of(pid, address)?;
             let point = frame.point(*x, *y)?;
-            unobstructed(pid, address, &frame, point)?;
+            no_window_over(address, &frame, point)?;
             let button = linux_button(*button).map_err(unsent)?;
             let pointer = pointer(slot)?;
             pointer.move_to(point)?;
+            // Motion (hover can open a layer) and each click can move focus
+            // or cover the point.
+            let layers = unobstructed(pid, address, &frame, point)?;
             for _ in 0..(*count).max(1) {
-                // Motion (hover can open a layer) and each click can move
-                // focus or cover the point.
-                ready(pid, address)?;
-                unobstructed(pid, address, &frame, point)?;
+                still_clear(pid, address, &frame, point, &layers)?;
                 let pressed = pointer.press(button);
                 let released = pointer.release(button);
                 pressed.and(released)?;
@@ -259,12 +259,12 @@ fn run(
             let frame = Frame::of(pid, address)?;
             let (x, y) = point.unwrap_or((frame.width / 2.0, frame.height / 2.0));
             let target = frame.point(x, y)?;
-            unobstructed(pid, address, &frame, target)?;
+            no_window_over(address, &frame, target)?;
             let pointer = pointer(slot)?;
             pointer.move_to(target)?;
+            let layers = unobstructed(pid, address, &frame, target)?;
             pointer.scroll(direction, *amount, || {
-                ready(pid, address)?;
-                unobstructed(pid, address, &frame, target)
+                still_clear(pid, address, &frame, target, &layers)
             })
         }
         Action::Drag {
@@ -276,11 +276,11 @@ fn run(
             // window, and the end point must not chase it.
             let frame = Frame::of(pid, address)?;
             let (start, end) = (frame.point(from.0, from.1)?, frame.point(to.0, to.1)?);
-            unobstructed(pid, address, &frame, start)?;
+            no_window_over(address, &frame, start)?;
             let pointer = pointer(slot)?;
             pointer.move_to(start)?;
-            ready(pid, address)?;
-            unobstructed(pid, address, &frame, start)?;
+            let layers = unobstructed(pid, address, &frame, start)?;
+            still_clear(pid, address, &frame, start, &layers)?;
             let moved = pointer.press(BTN_LEFT).and_then(|()| {
                 if let Some(started) = started.take() {
                     let _ = started.send(());
@@ -293,27 +293,50 @@ fn run(
     }
 }
 
-/// Refuse when something lies over window-local `point`: a window the
-/// window list shows above the target, or a top or overlay layer surface
-/// whose pixels there are not the target's (the backup check, since
-/// Hyprland reports no layer input regions).
-///
-/// `point` is the whole-pixel point in the layout box the pointer goes to.
-fn unobstructed(pid: u32, address: u64, frame: &Frame, point: (f64, f64)) -> Result<()> {
+/// Layer surfaces over a point, as Hyprland reported them.
+type Layers = Vec<(String, [f64; 4])>;
+
+/// The global logical point of the layout-box `point`.
+fn global(frame: &Frame, point: (f64, f64)) -> (f64, f64) {
     let (bx, by, _, _) = frame.space;
-    let global = (point.0 + f64::from(bx), point.1 + f64::from(by));
-    if let Some(window) = super::hyprland::occluding_window(address, global).map_err(unsent)? {
-        return Err(unsent(format!("{window} lies over the point")));
+    (point.0 + f64::from(bx), point.1 + f64::from(by))
+}
+
+/// Refuse when the window list shows a window over the layout-box `point`,
+/// or the target is gone or no longer holds it.
+fn no_window_over(address: u64, frame: &Frame, point: (f64, f64)) -> Result<()> {
+    match super::hyprland::occluding_window(address, global(frame, point)).map_err(unsent)? {
+        Some(window) => Err(unsent(format!("{window} lies over the point"))),
+        None => Ok(()),
     }
-    let Some((layer, rect)) = super::hyprland::covering_layer(global).map_err(unsent)? else {
-        return Ok(());
+}
+
+/// The full check, run once the pointer is at the layout-box `point`:
+/// no window over it, and for any top or overlay layer surface over it the
+/// screen there shows the target's own pixels (the backup check, since
+/// Hyprland reports no layer input regions). Returns the layers it cleared.
+fn unobstructed(pid: u32, address: u64, frame: &Frame, point: (f64, f64)) -> Result<Layers> {
+    no_window_over(address, frame, point)?;
+    let global = global(frame, point);
+    let layers = super::hyprland::covering_layers(global).map_err(unsent)?;
+    let Some((layer, _)) = layers.first() else {
+        return Ok(layers);
     };
+    // The patch must lie under every covering layer to show what covers it.
+    let rect = layers
+        .iter()
+        .map(|(_, rect)| *rect)
+        .reduce(|[ax, ay, aw, ah], [bx, by, bw, bh]| {
+            let (x, y) = (ax.max(bx), ay.max(by));
+            [x, y, (ax + aw).min(bx + bw) - x, (ay + ah).min(by + bh) - y]
+        })
+        .expect("at least one layer");
     for attempt in 0..2 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(60));
         }
         match pixels_match(pid, address, frame, global, rect).map_err(unsent)? {
-            Some(true) => return Ok(()),
+            Some(true) => return Ok(layers),
             Some(false) => {}
             None => {
                 return Err(unsent(format!(
@@ -324,6 +347,29 @@ fn unobstructed(pid: u32, address: u64, frame: &Frame, point: (f64, f64)) -> Res
         }
     }
     Err(unsent(format!("the \"{layer}\" layer covers the point")))
+}
+
+/// The quick check right before each press or wheel detent: the target has
+/// focus, no window lies over the point, the same layers do as when it was
+/// cleared, and the pointer is still there (the user did not move it).
+fn still_clear(
+    pid: u32,
+    address: u64,
+    frame: &Frame,
+    point: (f64, f64),
+    layers: &Layers,
+) -> Result<()> {
+    ready(pid, address)?;
+    no_window_over(address, frame, point)?;
+    let global = global(frame, point);
+    if super::hyprland::covering_layers(global).map_err(unsent)? != *layers {
+        return Err(unsent("the layers over the point changed"));
+    }
+    let (x, y) = super::hyprland::cursor_position().map_err(unsent)?;
+    if (x - global.0).abs() > 1.0 || (y - global.1).abs() > 1.0 {
+        return Err(unsent("the pointer moved away from the point"));
+    }
+    Ok(())
 }
 
 /// Whether the screen shows the target's own pixels at the global `point`,

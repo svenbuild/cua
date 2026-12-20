@@ -884,12 +884,13 @@ pub fn occluding_window(address: u64, point: (f64, f64)) -> Result<Option<String
 }
 
 /// Above `address` is a window covering `point` that is shown and, by
-/// Hyprland's stacking, drawn over it. A shown special workspace is drawn
-/// over the normal one, so only its own windows can cover a target on it.
-/// Over a fullscreen target only pinned windows and those allowed over
-/// fullscreen are drawn. Otherwise a pinned or fullscreen window, a floating
-/// window over a tiled target, or a floating window focused more recently
-/// than a floating target covers it.
+/// Hyprland's stacking, drawn over it. Pinned windows are drawn last. A
+/// shown special workspace is drawn over the normal one. Over a fullscreen
+/// window only pinned windows and those allowed over fullscreen are drawn.
+/// Floating windows are drawn over tiled ones, and among floating windows
+/// a later one in Hyprland's window list (its stacking order) is drawn over
+/// an earlier one. A target that is gone or no longer holds the point is
+/// refused too.
 ///
 /// Not covered: popups and tooltips of other clients (they lie outside
 /// their parent's rectangle) and a floating dialog Hyprland keeps over a
@@ -901,7 +902,10 @@ fn occluder(
     (x, y): (f64, f64),
 ) -> Option<String> {
     let hex = format!("0x{address:x}");
-    let target = clients.iter().find(|c| c["address"] == hex.as_str())?;
+    let Some(target_index) = clients.iter().position(|c| c["address"] == hex.as_str()) else {
+        return Some("the target window is gone".to_owned());
+    };
+    let target = &clients[target_index];
     let ids = |key: &str| -> HashSet<i64> {
         monitors
             .iter()
@@ -915,13 +919,6 @@ fn occluder(
     let pinned = |c: &serde_json::Value| c["pinned"] == true;
     let fullscreen = |c: &serde_json::Value| c["fullscreen"].as_i64().unwrap_or(0) > 0;
     let over_fullscreen = |c: &serde_json::Value| c["allowedOverFullscreen"] == true;
-    // -1: never focused, so never more recent than the focused target.
-    let recency = |c: &serde_json::Value| {
-        c["focusHistoryID"]
-            .as_i64()
-            .filter(|id| *id >= 0)
-            .unwrap_or(i64::MAX)
-    };
     let covers = |c: &serde_json::Value| {
         let (at, size) = (&c["at"], &c["size"]);
         let (Some(cx), Some(cy), Some(w), Some(h)) = (
@@ -934,12 +931,23 @@ fn occluder(
         };
         (cx..cx + w).contains(&x) && (cy..cy + h).contains(&y)
     };
+    if !covers(target) {
+        return Some("the point is no longer inside the target window".to_owned());
+    }
     clients
         .iter()
-        .filter(|c| c["address"] != hex.as_str() && c["mapped"] != false && c["hidden"] != true)
-        .filter(|c| pinned(c) || active.contains(&workspace(c)) || special.contains(&workspace(c)))
-        .filter(|c| covers(c))
-        .find(|c| {
+        .enumerate()
+        .filter(|(_, c)| {
+            c["address"] != hex.as_str() && c["mapped"] != false && c["hidden"] != true
+        })
+        .filter(|(_, c)| {
+            pinned(c) || active.contains(&workspace(c)) || special.contains(&workspace(c))
+        })
+        .filter(|(_, c)| covers(c))
+        .find(|(index, c)| {
+            if pinned(c) != pinned(target) {
+                return pinned(c);
+            }
             let (c_special, target_special) = (
                 special.contains(&workspace(c)),
                 special.contains(&workspace(target)),
@@ -948,13 +956,17 @@ fn occluder(
                 return c_special;
             }
             if fullscreen(target) {
-                return pinned(c) || over_fullscreen(c);
+                return over_fullscreen(c);
             }
-            (pinned(c) && !pinned(target))
-                || fullscreen(c)
-                || (floating(c) && !floating(target))
-                || (floating(c) && floating(target) && recency(c) < recency(target))
+            if fullscreen(c) {
+                return !over_fullscreen(target);
+            }
+            if floating(c) != floating(target) {
+                return floating(c);
+            }
+            floating(c) && *index > target_index
         })
+        .map(|(_, c)| c)
         .map(|c| {
             format!(
                 "window \"{}\" ({})",
@@ -964,19 +976,21 @@ fn occluder(
         })
 }
 
-/// A layer surface on the top or overlay level covering the global logical
-/// `point`, other than the agent cursor's own: its namespace and rectangle
-/// (x, y, width, height). Hyprland does not report a layer's input region,
-/// so a covering layer may still let the point through: callers decide by
-/// comparing pixels.
-pub fn covering_layer(point: (f64, f64)) -> Result<Option<(String, [f64; 4])>> {
+/// The layer surfaces on the top and overlay levels covering the global
+/// logical `point`, other than the agent cursor's own: namespace and
+/// rectangle (x, y, width, height) of each. Hyprland does not report a
+/// layer's input region, so a covering layer may still let the point
+/// through: callers decide by comparing pixels.
+pub fn covering_layers(point: (f64, f64)) -> Result<Vec<(String, [f64; 4])>> {
     let layers: serde_json::Value = query("j/layers")?;
-    Ok(top_layer_at(&layers, point))
+    Ok(top_layers_at(&layers, point))
 }
 
-fn top_layer_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Option<(String, [f64; 4])> {
-    layers
-        .as_object()?
+fn top_layers_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Vec<(String, [f64; 4])> {
+    let Some(monitors) = layers.as_object() else {
+        return Vec::new();
+    };
+    monitors
         .values()
         .flat_map(|monitor| {
             ["2", "3"]
@@ -985,7 +999,7 @@ fn top_layer_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Option<(Strin
                 .flatten()
         })
         .filter(|layer| layer["namespace"] != super::overlay::AGENT_CURSOR_LAYER)
-        .find_map(|layer| {
+        .filter_map(|layer| {
             let rect = [
                 layer["x"].as_f64()?,
                 layer["y"].as_f64()?,
@@ -996,6 +1010,7 @@ fn top_layer_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Option<(Strin
             (w > 1.0 && h > 1.0 && (lx..lx + w).contains(&x) && (ly..ly + h).contains(&y))
                 .then(|| (layer["namespace"].as_str().unwrap_or("").to_owned(), rect))
         })
+        .collect()
 }
 
 /// The screen at the global logical rectangle, without the pointer, at
@@ -2260,7 +2275,7 @@ mod tests {
 
 #[cfg(test)]
 mod occlusion_tests {
-    use super::{occluder, top_layer_at};
+    use super::{occluder, top_layers_at};
     use serde_json::json;
 
     fn client(
@@ -2303,7 +2318,15 @@ mod occlusion_tests {
 
     #[test]
     fn windows_below_or_elsewhere_do_not_occlude() {
+        // A tiled window, one on a hidden workspace, and a floating window
+        // earlier in Hyprland's window list (so stacked below).
         let clients = [
+            client(
+                "0x40",
+                [0, 0],
+                [800, 600],
+                json!({"floating": true, "focusHistoryID": 3}),
+            ),
             client(
                 "0x10",
                 [0, 0],
@@ -2316,12 +2339,6 @@ mod occlusion_tests {
                 [0, 0],
                 [800, 600],
                 json!({"floating": true, "workspace": {"id": 2}}),
-            ),
-            client(
-                "0x40",
-                [0, 0],
-                [800, 600],
-                json!({"floating": true, "focusHistoryID": 3}),
             ),
         ];
         assert!(occluder(&clients, &monitors(), 0x10, (150.0, 150.0)).is_none());
@@ -2394,20 +2411,71 @@ mod occlusion_tests {
     }
 
     #[test]
-    fn never_focused_floating_windows_are_not_more_recent() {
+    fn floating_windows_stack_in_window_list_order() {
+        let below = client("0x20", [0, 0], [300, 300], json!({"floating": true}));
+        let target = client(
+            "0x10",
+            [0, 0],
+            [800, 600],
+            json!({"floating": true, "focusHistoryID": 0}),
+        );
+        let above = client(
+            "0x30",
+            [0, 0],
+            [300, 300],
+            json!({"floating": true, "focusHistoryID": -1}),
+        );
+        assert!(occluder(
+            &[below.clone(), target.clone()],
+            &monitors(),
+            0x10,
+            (10.0, 10.0)
+        )
+        .is_none());
+        assert!(occluder(&[target, above], &monitors(), 0x10, (10.0, 10.0)).is_some());
+    }
+
+    #[test]
+    fn a_gone_or_moved_target_is_refused() {
+        let clients = [client("0x10", [0, 0], [800, 600], json!({}))];
+        assert!(occluder(&clients, &monitors(), 0x99, (10.0, 10.0))
+            .unwrap()
+            .contains("gone"));
+        assert!(occluder(&clients, &monitors(), 0x10, (900.0, 10.0))
+            .unwrap()
+            .contains("no longer"));
+    }
+
+    #[test]
+    fn pinned_windows_cover_even_a_special_workspace_target() {
         let clients = [
             client(
                 "0x10",
                 [0, 0],
                 [800, 600],
-                json!({"floating": true, "focusHistoryID": 0}),
+                json!({"workspace": {"id": -98}}),
             ),
             client(
                 "0x20",
                 [0, 0],
                 [300, 300],
-                json!({"floating": true, "focusHistoryID": -1}),
+                json!({"pinned": true, "floating": true}),
             ),
+        ];
+        let shown = vec![json!({"activeWorkspace": {"id": 1}, "specialWorkspace": {"id": -98}})];
+        assert!(occluder(&clients, &shown, 0x10, (10.0, 10.0)).is_some());
+    }
+
+    #[test]
+    fn a_target_allowed_over_fullscreen_is_not_covered_by_it() {
+        let clients = [
+            client(
+                "0x10",
+                [0, 0],
+                [300, 300],
+                json!({"floating": true, "allowedOverFullscreen": true}),
+            ),
+            client("0x20", [0, 0], [800, 600], json!({"fullscreen": 2})),
         ];
         assert!(occluder(&clients, &monitors(), 0x10, (10.0, 10.0)).is_none());
     }
@@ -2419,12 +2487,13 @@ mod occlusion_tests {
             "2": [{"namespace": "bar", "x": 0, "y": 0, "w": 78, "h": 1080}],
             "3": [{"namespace": "cua-agent-cursor", "x": 0, "y": 0, "w": 1920, "h": 1080}],
         }}});
-        assert_eq!(
-            top_layer_at(&layers, (10.0, 500.0))
+        let names = |point| -> Vec<String> {
+            top_layers_at(&layers, point)
+                .into_iter()
                 .map(|(name, _)| name)
-                .as_deref(),
-            Some("bar")
-        );
-        assert_eq!(top_layer_at(&layers, (500.0, 500.0)), None);
+                .collect()
+        };
+        assert_eq!(names((10.0, 500.0)), ["bar"]);
+        assert!(names((500.0, 500.0)).is_empty());
     }
 }
