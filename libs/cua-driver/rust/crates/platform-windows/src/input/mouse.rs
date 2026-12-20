@@ -909,7 +909,7 @@ fn send_click_synthesized_mods_impl(
             if prev_cursor_valid {
                 let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
             }
-        } else if mode == ClickMode::Window && prev_cursor_valid {
+        } else if mode == ClickMode::Window && prev_cursor_valid && unread.is_none() {
             // Restore our injected movement, but leave a later user/app move alone.
             let mut current_cursor = POINT::default();
             if GetCursorPos(&mut current_cursor).is_ok()
@@ -920,6 +920,10 @@ fn send_click_synthesized_mods_impl(
         }
         drop(noactivate);
         if let Some(error) = unread {
+            // The target may still read the click: keep it in front.
+            if let Some(worker) = &_worker {
+                worker.leave_focus("the target did not confirm it read the click");
+            }
             return Err(error);
         }
         if !sent_ok {

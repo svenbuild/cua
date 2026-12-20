@@ -927,6 +927,19 @@ fn thread_activation_processed(foreground: HWND) -> bool {
 /// (UWP frame hosts). Once the sentinel is sent it must be read: a sentinel
 /// left in the queue would later confirm other input falsely, so an unread
 /// one after the keyboard path's 2 s is an `input_delivery_stalled` error.
+/// A click whose read Windows did not confirm. The previous foreground and
+/// cursor must stay put, since the target may still read it.
+#[derive(Debug)]
+pub(crate) struct ClickUnread(String);
+
+impl std::fmt::Display for ClickUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ClickUnread {}
+
 pub(crate) fn confirm_input_read(target: HWND) -> Result<bool> {
     let foreground = unsafe { GetForegroundWindow() };
     let thread = |hwnd: HWND| unsafe { GetWindowThreadProcessId(hwnd, None) };
@@ -940,15 +953,34 @@ pub(crate) fn confirm_input_read(target: HWND) -> Result<bool> {
     let Some(queue) = InputQueueAttachment::attach(foreground) else {
         return Ok(false);
     };
-    anyhow::ensure!(
-        queue.wait_for_drain(Duration::from_secs(2)),
-        "input_delivery_stalled: Windows did not confirm that the target read the click \
-         within 2000 ms. It was sent and may still take effect; inspect the target before \
-         repeating it. Foreground window now: {}. {}",
-        window_label(unsafe { GetForegroundWindow() }),
-        queue.stall_detail(unsafe { GetForegroundWindow() }),
-    );
-    Ok(true)
+    match queue.drain(Duration::from_secs(2)) {
+        Drain::Read => Ok(true),
+        Drain::NotInserted => Ok(false),
+        Drain::Unread => {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                GetKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+            };
+            // While attached the shared key state shows whether the target
+            // already took the button-up and is only busy in its handler.
+            let busy = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+                .iter()
+                .all(|button| unsafe { GetKeyState(button.0 as i32) } >= 0);
+            let now = unsafe { GetForegroundWindow() };
+            Err(ClickUnread(format!(
+                "input_delivery_stalled: Windows did not confirm within 2000 ms that the target \
+                 read the click{}. It was sent and may still take effect; inspect the target \
+                 before repeating it. Foreground window now: {}. {}",
+                if busy {
+                    " (it took the button-up and is still busy handling it)"
+                } else {
+                    ""
+                },
+                window_label(now),
+                queue.stall_detail(now),
+            ))
+            .into())
+        }
+    }
 }
 
 fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
@@ -1032,7 +1064,14 @@ fn with_confirmed_foreground<T>(
             );
             Ok(())
         })?;
-        focus()?;
+        if let Err(error) = focus() {
+            // A focus click the target has not read must not have the
+            // previous foreground restored under it.
+            if error.is::<ClickUnread>() {
+                turn = TypingTurn::Undrained;
+            }
+            return Err(error);
+        }
         let deadline = Dispatch::current().limit(Instant::now() + Duration::from_millis(250));
         let actual = desktop()
             .until(deadline, |_| {
@@ -1118,6 +1157,13 @@ fn with_confirmed_foreground<T>(
 /// "mask key" convention AutoHotkey uses): applications do not bind it and it
 /// produces no character.
 const DRAIN_SENTINEL_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Drain {
+    Read,
+    NotInserted,
+    Unread,
+}
 
 enum UnitRead {
     Read,
@@ -1401,25 +1447,35 @@ impl InputQueueAttachment {
     /// queue's synchronous key state, whose toggle bit flips only when the
     /// target thread reads the sentinel key-down.
     fn wait_for_drain(&self, timeout: Duration) -> bool {
+        self.drain(timeout) == Drain::Read
+    }
+
+    /// [`Self::wait_for_drain`], telling apart a sentinel Windows did not
+    /// take (nothing queued, a held half is released) from one left unread.
+    fn drain(&self, timeout: Duration) -> Drain {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
         let toggled = || unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) } & 1;
         let before = toggled();
         let sentinel = [sentinel_key_input(false), sentinel_key_input(true)];
         let sent = unsafe { SendInput(&sentinel, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return Drain::NotInserted;
+        }
         if sent as usize != sentinel.len() {
-            return false;
+            let _ = unsafe { SendInput(&sentinel[1..], std::mem::size_of::<INPUT>() as i32) };
+            return Drain::Unread;
         }
         let deadline = Instant::now() + timeout;
         loop {
             if self.read_by_target(toggled() != before) {
-                return true;
+                return Drain::Read;
             }
             if Instant::now() >= deadline {
                 tracing::warn!(
                     "foreground input drain: target thread did not consume the sentinel within {} ms",
                     timeout.as_millis()
                 );
-                return false;
+                return Drain::Unread;
             }
             self.idle(Duration::from_millis(5));
         }
