@@ -898,6 +898,28 @@ mod tests {
         assert_eq!(patch_span(798.0, (0.0, 800.0), (797.0, 1000.0)), (797.0, 3));
     }
 
+    /// Moves the real pointer on a live Hyprland session:
+    /// `cargo test ... -- --ignored live_pointer_lands`.
+    #[test]
+    #[ignore = "moves the pointer of a live Hyprland session"]
+    fn live_pointer_lands_on_the_layout_point() {
+        let (bx, by, bw, bh) = super::super::hyprland::pointer_space().unwrap().unwrap();
+        let mut pointer = Pointer::connect().unwrap();
+        for (x, y) in [
+            (2640.0, 540.0),
+            (1700.0, 100.0),
+            (4000.0, 900.0),
+            (100.0, 100.0),
+        ] {
+            pointer
+                .move_to((x - f64::from(bx), y - f64::from(by)))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let at = super::super::hyprland::cursor_position().unwrap();
+            eprintln!("asked ({x}, {y}) in box {bx},{by} {bw}x{bh}: cursor at {at:?}");
+        }
+    }
+
     #[test]
     fn buttons_map_from_x11_numbers() {
         assert_eq!(linux_button(1).unwrap(), BTN_LEFT);
