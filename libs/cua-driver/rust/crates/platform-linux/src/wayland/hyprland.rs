@@ -875,6 +875,130 @@ pub(super) fn attested_wayland_socket() -> Result<std::os::unix::net::UnixStream
     Ok(socket)
 }
 
+/// The window that lies above the window at `address` at the global logical
+/// `point`, described for a refusal; `None` when the window list shows none.
+pub fn occluding_window(address: u64, point: (f64, f64)) -> Result<Option<String>> {
+    let clients: Vec<serde_json::Value> = query("j/clients")?;
+    let monitors: Vec<serde_json::Value> = query("j/monitors")?;
+    Ok(occluder(&clients, &monitors, address, point))
+}
+
+/// Above `address` is a window covering `point` that is shown and, by
+/// Hyprland's stacking, drawn over it: on a shown special workspace, pinned,
+/// fullscreen, floating over a tiled target, or floating and used more
+/// recently than a floating target.
+fn occluder(
+    clients: &[serde_json::Value],
+    monitors: &[serde_json::Value],
+    address: u64,
+    (x, y): (f64, f64),
+) -> Option<String> {
+    let hex = format!("0x{address:x}");
+    let target = clients.iter().find(|c| c["address"] == hex.as_str())?;
+    let ids = |key: &str| -> HashSet<i64> {
+        monitors
+            .iter()
+            .filter_map(|m| m[key]["id"].as_i64())
+            .filter(|id| *id != 0)
+            .collect()
+    };
+    let (active, special) = (ids("activeWorkspace"), ids("specialWorkspace"));
+    let workspace = |c: &serde_json::Value| c["workspace"]["id"].as_i64().unwrap_or(0);
+    let floating = |c: &serde_json::Value| c["floating"] == true;
+    let pinned = |c: &serde_json::Value| c["pinned"] == true;
+    let fullscreen = |c: &serde_json::Value| c["fullscreen"].as_i64().unwrap_or(0) > 0;
+    let recency = |c: &serde_json::Value| c["focusHistoryID"].as_i64().unwrap_or(i64::MAX);
+    let covers = |c: &serde_json::Value| {
+        let (at, size) = (&c["at"], &c["size"]);
+        let (Some(cx), Some(cy), Some(w), Some(h)) = (
+            at[0].as_f64(),
+            at[1].as_f64(),
+            size[0].as_f64(),
+            size[1].as_f64(),
+        ) else {
+            return false;
+        };
+        (cx..cx + w).contains(&x) && (cy..cy + h).contains(&y)
+    };
+    clients
+        .iter()
+        .filter(|c| c["address"] != hex.as_str() && c["mapped"] != false && c["hidden"] != true)
+        .filter(|c| pinned(c) || active.contains(&workspace(c)) || special.contains(&workspace(c)))
+        .filter(|c| covers(c))
+        .find(|c| {
+            (special.contains(&workspace(c)) && !special.contains(&workspace(target)))
+                || (pinned(c) && !pinned(target))
+                || (fullscreen(c) && !fullscreen(target))
+                || (!fullscreen(target) && floating(c) && !floating(target))
+                || (floating(c) && floating(target) && recency(c) < recency(target))
+        })
+        .map(|c| {
+            format!(
+                "window \"{}\" ({})",
+                c["title"].as_str().unwrap_or(""),
+                c["class"].as_str().unwrap_or("")
+            )
+        })
+}
+
+/// The namespace of a layer surface on the top or overlay level covering the
+/// global logical `point`, other than the agent cursor's own. Hyprland does
+/// not report a layer's input region, so a covering layer may still let the
+/// point through: callers decide by comparing pixels.
+pub fn covering_layer(point: (f64, f64)) -> Result<Option<String>> {
+    let layers: serde_json::Value = query("j/layers")?;
+    Ok(top_layer_at(&layers, point))
+}
+
+fn top_layer_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Option<String> {
+    layers
+        .as_object()?
+        .values()
+        .flat_map(|monitor| {
+            ["2", "3"]
+                .into_iter()
+                .filter_map(move |level| monitor["levels"][level].as_array())
+                .flatten()
+        })
+        .filter(|layer| layer["namespace"] != super::overlay::AGENT_CURSOR_LAYER)
+        .find(|layer| {
+            let (Some(lx), Some(ly), Some(w), Some(h)) = (
+                layer["x"].as_f64(),
+                layer["y"].as_f64(),
+                layer["w"].as_f64(),
+                layer["h"].as_f64(),
+            ) else {
+                return false;
+            };
+            w > 1.0 && h > 1.0 && (lx..lx + w).contains(&x) && (ly..ly + h).contains(&y)
+        })
+        .map(|layer| layer["namespace"].as_str().unwrap_or("").to_owned())
+}
+
+/// The screen at the global logical rectangle, without the pointer, scaled
+/// to `width` x `height` logical pixels.
+pub fn capture_region(x: i64, y: i64, width: u32, height: u32) -> Result<image::RgbaImage> {
+    let region = format!("{x},{y} {width}x{height}");
+    let out = std::process::Command::new("grim")
+        .args(["-t", "png", "-l", "0", "-g", &region, "-"])
+        .output()
+        .context("grim is required to check what covers a Hyprland point")?;
+    if !out.status.success() || out.stdout.is_empty() {
+        bail!(
+            "grim could not capture {region}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let image = image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)?;
+    Ok(if image.width() == width && image.height() == height {
+        image.to_rgba8()
+    } else {
+        image
+            .resize_exact(width, height, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    })
+}
+
 /// Whether any output is in DPMS standby. The plugin refuses all isolated
 /// and foreground input then (`session_unavailable`), by design.
 pub fn any_output_asleep() -> Result<bool> {
@@ -2088,5 +2212,112 @@ mod tests {
         // not hide windows on a special workspace.
         let with_id: Vec<Monitor> = serde_json::from_str(MONITORS_WITH_SPECIAL_ID).unwrap();
         assert_eq!(active_workspaces(with_id), HashSet::from([1, -99]));
+    }
+}
+
+#[cfg(test)]
+mod occlusion_tests {
+    use super::{occluder, top_layer_at};
+    use serde_json::json;
+
+    fn client(
+        address: &str,
+        at: [i64; 2],
+        size: [i64; 2],
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut c = json!({
+            "address": address, "at": at, "size": size, "workspace": {"id": 1},
+            "floating": false, "pinned": false, "fullscreen": 0, "focusHistoryID": 5,
+            "mapped": true, "hidden": false, "title": "t", "class": "c",
+        });
+        c.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        c
+    }
+
+    fn monitors() -> Vec<serde_json::Value> {
+        vec![json!({"activeWorkspace": {"id": 1}, "specialWorkspace": {"id": 0}})]
+    }
+
+    #[test]
+    fn floating_window_over_a_tiled_target_occludes() {
+        let clients = [
+            client("0x10", [0, 0], [800, 600], json!({"focusHistoryID": 0})),
+            client(
+                "0x20",
+                [100, 100],
+                [200, 200],
+                json!({"floating": true, "title": "Popup"}),
+            ),
+        ];
+        assert!(occluder(&clients, &monitors(), 0x10, (150.0, 150.0))
+            .unwrap()
+            .contains("Popup"));
+        assert!(occluder(&clients, &monitors(), 0x10, (50.0, 50.0)).is_none());
+    }
+
+    #[test]
+    fn windows_below_or_elsewhere_do_not_occlude() {
+        let clients = [
+            client(
+                "0x10",
+                [0, 0],
+                [800, 600],
+                json!({"floating": true, "focusHistoryID": 0}),
+            ),
+            client("0x20", [0, 0], [800, 600], json!({})),
+            client(
+                "0x30",
+                [0, 0],
+                [800, 600],
+                json!({"floating": true, "workspace": {"id": 2}}),
+            ),
+            client(
+                "0x40",
+                [0, 0],
+                [800, 600],
+                json!({"floating": true, "focusHistoryID": 3}),
+            ),
+        ];
+        assert!(occluder(&clients, &monitors(), 0x10, (150.0, 150.0)).is_none());
+    }
+
+    #[test]
+    fn pinned_and_special_workspace_windows_occlude() {
+        let pinned = [
+            client("0x10", [0, 0], [800, 600], json!({"focusHistoryID": 0})),
+            client(
+                "0x20",
+                [0, 0],
+                [300, 300],
+                json!({"pinned": true, "workspace": {"id": 7}}),
+            ),
+        ];
+        assert!(occluder(&pinned, &monitors(), 0x10, (10.0, 10.0)).is_some());
+        let special = [
+            client("0x10", [0, 0], [800, 600], json!({"focusHistoryID": 0})),
+            client(
+                "0x20",
+                [0, 0],
+                [300, 300],
+                json!({"workspace": {"id": -98}}),
+            ),
+        ];
+        let shown = vec![json!({"activeWorkspace": {"id": 1}, "specialWorkspace": {"id": -98}})];
+        assert!(occluder(&special, &shown, 0x10, (10.0, 10.0)).is_some());
+        assert!(occluder(&special, &monitors(), 0x10, (10.0, 10.0)).is_none());
+    }
+
+    #[test]
+    fn top_layers_cover_points_but_not_the_agent_cursor() {
+        let layers = json!({"DP-1": {"levels": {
+            "1": [{"namespace": "home", "x": 0, "y": 0, "w": 1920, "h": 1080}],
+            "2": [{"namespace": "bar", "x": 0, "y": 0, "w": 78, "h": 1080}],
+            "3": [{"namespace": "cua-agent-cursor", "x": 0, "y": 0, "w": 1920, "h": 1080}],
+        }}});
+        assert_eq!(top_layer_at(&layers, (10.0, 500.0)).as_deref(), Some("bar"));
+        assert_eq!(top_layer_at(&layers, (500.0, 500.0)), None);
     }
 }

@@ -57,6 +57,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
+/// Namespace of the agent cursor's layer surface.
+pub(super) const AGENT_CURSOR_LAYER: &str = "cua-agent-cursor";
+
 /// Commands the overlay owner thread accepts. The richer commands the
 /// cross-platform [`RenderStateCore`] understands (MoveTo, ClickPulse,
 /// SetPressed) are forwarded as-is so the layer-shell overlay matches the
@@ -793,7 +796,7 @@ fn ensure_layer_surface(state: &mut OverlayState, id: u32, qh: &QueueHandle<Over
         &surface,
         Some(&output.output),
         Layer::Overlay,
-        "cua-agent-cursor".to_string(),
+        AGENT_CURSOR_LAYER.to_string(),
         qh,
         LayerData { id },
     );

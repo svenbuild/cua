@@ -42,6 +42,11 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(600);
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Side of the square compared when a layer surface may cover a point.
+const PATCH: u32 = 7;
+/// Largest mean RGB difference, per channel, of a patch still seen as the
+/// target's own pixels (compression and blending noise).
+const MAX_PATCH_DIFFERENCE: f64 = 12.0;
 /// Budget of a pointer call before its own gesture time.
 const POINTER_BUDGET: Duration = Duration::from_secs(10);
 /// Time a call keeps after its keyboard session's deadline to report.
@@ -227,6 +232,7 @@ fn run(
         } => {
             let frame = Frame::of(pid, address)?;
             let point = frame.point(*x, *y)?;
+            unobstructed(pid, address, &frame, (*x, *y))?;
             let button = linux_button(*button).map_err(unsent)?;
             let pointer = pointer(slot)?;
             pointer.move_to(point)?;
@@ -250,8 +256,10 @@ fn run(
         } => {
             let frame = Frame::of(pid, address)?;
             let (x, y) = point.unwrap_or((frame.width / 2.0, frame.height / 2.0));
+            let target = frame.point(x, y)?;
+            unobstructed(pid, address, &frame, (x, y))?;
             let pointer = pointer(slot)?;
-            pointer.move_to(frame.point(x, y)?)?;
+            pointer.move_to(target)?;
             pointer.scroll(direction, *amount, || ready(pid, address))
         }
         Action::Drag {
@@ -263,6 +271,7 @@ fn run(
             // window, and the end point must not chase it.
             let frame = Frame::of(pid, address)?;
             let (start, end) = (frame.point(from.0, from.1)?, frame.point(to.0, to.1)?);
+            unobstructed(pid, address, &frame, *from)?;
             let pointer = pointer(slot)?;
             pointer.move_to(start)?;
             ready(pid, address)?;
@@ -275,6 +284,74 @@ fn run(
             let released = pointer.release(BTN_LEFT);
             moved.and(released)
         }
+    }
+}
+
+/// Refuse when something lies over window-local `point`: a window the
+/// window list shows above the target, or a top or overlay layer surface
+/// whose pixels there are not the target's (the backup check, since
+/// Hyprland reports no layer input regions).
+fn unobstructed(pid: u32, address: u64, frame: &Frame, point: (f64, f64)) -> Result<()> {
+    let global = (frame.x + point.0, frame.y + point.1);
+    if let Some(window) = super::hyprland::occluding_window(address, global).map_err(unsent)? {
+        return Err(unsent(format!("{window} lies over the point")));
+    }
+    let Some(layer) = super::hyprland::covering_layer(global).map_err(unsent)? else {
+        return Ok(());
+    };
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        if pixels_match(pid, address, frame, point).map_err(unsent)? {
+            return Ok(());
+        }
+    }
+    Err(unsent(format!("the \"{layer}\" layer covers the point")))
+}
+
+/// Whether the screen shows the target's own pixels at `point`. The patch
+/// lies up and left of the point, so an agent cursor drawn with its tip
+/// there stays out of it.
+fn pixels_match(pid: u32, address: u64, frame: &Frame, point: (f64, f64)) -> Result<bool> {
+    let corner = |at: f64, size: f64| {
+        (at.floor() - f64::from(PATCH)).clamp(0.0, (size - f64::from(PATCH)).max(0.0))
+    };
+    let (px, py) = (corner(point.0, frame.width), corner(point.1, frame.height));
+    let window =
+        image::load_from_memory(&super::hyprland::capture(address, Some(pid))?)?.to_rgba8();
+    let screen = super::hyprland::capture_region(
+        (frame.x + px) as i64,
+        (frame.y + py) as i64,
+        PATCH,
+        PATCH,
+    )?;
+    Ok(patch_difference(&window, (px as u32, py as u32), &screen) <= MAX_PATCH_DIFFERENCE)
+}
+
+/// Mean RGB difference per channel between `screen` and the same-sized
+/// patch of `window` at `corner`; patch pixels outside `window` count fully.
+fn patch_difference(
+    window: &image::RgbaImage,
+    corner: (u32, u32),
+    screen: &image::RgbaImage,
+) -> f64 {
+    let mut total = 0.0;
+    let mut count = 0.0;
+    for (x, y, pixel) in screen.enumerate_pixels() {
+        let theirs = window.get_pixel_checked(corner.0 + x, corner.1 + y);
+        for channel in 0..3 {
+            total += match theirs {
+                Some(own) => f64::from(own[channel].abs_diff(pixel[channel])),
+                None => 255.0,
+            };
+            count += 1.0;
+        }
+    }
+    if count == 0.0 {
+        255.0
+    } else {
+        total / count
     }
 }
 
@@ -677,6 +754,22 @@ mod tests {
         let late = crate::input::action::Action::new(Duration::from_secs(60));
         cancellation.abandon_on_cancel(late.clone());
         assert!(late.is_abandoned());
+    }
+
+    #[test]
+    fn patches_match_only_the_targets_own_pixels() {
+        let window =
+            image::RgbaImage::from_fn(20, 20, |x, _| image::Rgba([x as u8 * 10, 0, 0, 255]));
+        let same = image::RgbaImage::from_fn(PATCH, PATCH, |x, _| {
+            image::Rgba([(x as u8 + 5) * 10, 0, 0, 255])
+        });
+        assert_eq!(patch_difference(&window, (5, 5), &same), 0.0);
+        let covered = image::RgbaImage::from_pixel(PATCH, PATCH, image::Rgba([200, 200, 200, 255]));
+        assert!(patch_difference(&window, (5, 5), &covered) > MAX_PATCH_DIFFERENCE);
+        assert_eq!(
+            patch_difference(&window, (18, 18), &same) > MAX_PATCH_DIFFERENCE,
+            true
+        );
     }
 
     #[test]
