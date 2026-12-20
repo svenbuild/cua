@@ -884,9 +884,16 @@ pub fn occluding_window(address: u64, point: (f64, f64)) -> Result<Option<String
 }
 
 /// Above `address` is a window covering `point` that is shown and, by
-/// Hyprland's stacking, drawn over it: on a shown special workspace, pinned,
-/// fullscreen, floating over a tiled target, or floating and used more
-/// recently than a floating target.
+/// Hyprland's stacking, drawn over it. A shown special workspace is drawn
+/// over the normal one, so only its own windows can cover a target on it.
+/// Over a fullscreen target only pinned windows and those allowed over
+/// fullscreen are drawn. Otherwise a pinned or fullscreen window, a floating
+/// window over a tiled target, or a floating window focused more recently
+/// than a floating target covers it.
+///
+/// Not covered: popups and tooltips of other clients (they lie outside
+/// their parent's rectangle) and a floating dialog Hyprland keeps over a
+/// fullscreen window it was created over (not reported).
 fn occluder(
     clients: &[serde_json::Value],
     monitors: &[serde_json::Value],
@@ -907,7 +914,14 @@ fn occluder(
     let floating = |c: &serde_json::Value| c["floating"] == true;
     let pinned = |c: &serde_json::Value| c["pinned"] == true;
     let fullscreen = |c: &serde_json::Value| c["fullscreen"].as_i64().unwrap_or(0) > 0;
-    let recency = |c: &serde_json::Value| c["focusHistoryID"].as_i64().unwrap_or(i64::MAX);
+    let over_fullscreen = |c: &serde_json::Value| c["allowedOverFullscreen"] == true;
+    // -1: never focused, so never more recent than the focused target.
+    let recency = |c: &serde_json::Value| {
+        c["focusHistoryID"]
+            .as_i64()
+            .filter(|id| *id >= 0)
+            .unwrap_or(i64::MAX)
+    };
     let covers = |c: &serde_json::Value| {
         let (at, size) = (&c["at"], &c["size"]);
         let (Some(cx), Some(cy), Some(w), Some(h)) = (
@@ -926,10 +940,19 @@ fn occluder(
         .filter(|c| pinned(c) || active.contains(&workspace(c)) || special.contains(&workspace(c)))
         .filter(|c| covers(c))
         .find(|c| {
-            (special.contains(&workspace(c)) && !special.contains(&workspace(target)))
-                || (pinned(c) && !pinned(target))
-                || (fullscreen(c) && !fullscreen(target))
-                || (!fullscreen(target) && floating(c) && !floating(target))
+            let (c_special, target_special) = (
+                special.contains(&workspace(c)),
+                special.contains(&workspace(target)),
+            );
+            if c_special != target_special {
+                return c_special;
+            }
+            if fullscreen(target) {
+                return pinned(c) || over_fullscreen(c);
+            }
+            (pinned(c) && !pinned(target))
+                || fullscreen(c)
+                || (floating(c) && !floating(target))
                 || (floating(c) && floating(target) && recency(c) < recency(target))
         })
         .map(|c| {
@@ -941,16 +964,17 @@ fn occluder(
         })
 }
 
-/// The namespace of a layer surface on the top or overlay level covering the
-/// global logical `point`, other than the agent cursor's own. Hyprland does
-/// not report a layer's input region, so a covering layer may still let the
-/// point through: callers decide by comparing pixels.
-pub fn covering_layer(point: (f64, f64)) -> Result<Option<String>> {
+/// A layer surface on the top or overlay level covering the global logical
+/// `point`, other than the agent cursor's own: its namespace and rectangle
+/// (x, y, width, height). Hyprland does not report a layer's input region,
+/// so a covering layer may still let the point through: callers decide by
+/// comparing pixels.
+pub fn covering_layer(point: (f64, f64)) -> Result<Option<(String, [f64; 4])>> {
     let layers: serde_json::Value = query("j/layers")?;
     Ok(top_layer_at(&layers, point))
 }
 
-fn top_layer_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Option<String> {
+fn top_layer_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Option<(String, [f64; 4])> {
     layers
         .as_object()?
         .values()
@@ -961,35 +985,54 @@ fn top_layer_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Option<String
                 .flatten()
         })
         .filter(|layer| layer["namespace"] != super::overlay::AGENT_CURSOR_LAYER)
-        .find(|layer| {
-            let (Some(lx), Some(ly), Some(w), Some(h)) = (
-                layer["x"].as_f64(),
-                layer["y"].as_f64(),
-                layer["w"].as_f64(),
-                layer["h"].as_f64(),
-            ) else {
-                return false;
-            };
-            w > 1.0 && h > 1.0 && (lx..lx + w).contains(&x) && (ly..ly + h).contains(&y)
+        .find_map(|layer| {
+            let rect = [
+                layer["x"].as_f64()?,
+                layer["y"].as_f64()?,
+                layer["w"].as_f64()?,
+                layer["h"].as_f64()?,
+            ];
+            let [lx, ly, w, h] = rect;
+            (w > 1.0 && h > 1.0 && (lx..lx + w).contains(&x) && (ly..ly + h).contains(&y))
+                .then(|| (layer["namespace"].as_str().unwrap_or("").to_owned(), rect))
         })
-        .map(|layer| layer["namespace"].as_str().unwrap_or("").to_owned())
 }
 
-/// The screen at the global logical rectangle, without the pointer, scaled
-/// to `width` x `height` logical pixels.
+/// The screen at the global logical rectangle, without the pointer, at
+/// `width` x `height` logical pixels. grim renders it at scale 1 so it is
+/// not resampled twice; it is stopped after `GRIM_TIMEOUT`.
 pub fn capture_region(x: i64, y: i64, width: u32, height: u32) -> Result<image::RgbaImage> {
+    use std::io::Read as _;
+    const GRIM_TIMEOUT: Duration = Duration::from_secs(2);
     let region = format!("{x},{y} {width}x{height}");
-    let out = std::process::Command::new("grim")
-        .args(["-t", "png", "-l", "0", "-g", &region, "-"])
-        .output()
+    let mut child = std::process::Command::new("grim")
+        .args(["-t", "png", "-l", "0", "-s", "1", "-g", &region, "-"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .context("grim is required to check what covers a Hyprland point")?;
-    if !out.status.success() || out.stdout.is_empty() {
-        bail!(
-            "grim could not capture {region}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let deadline = Instant::now() + GRIM_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("grim did not capture {region} in time");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut png = Vec::new();
+    child
+        .stdout
+        .take()
+        .context("grim stdout")?
+        .read_to_end(&mut png)?;
+    if !status.success() || png.is_empty() {
+        bail!("grim could not capture {region}");
     }
-    let image = image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)?;
+    let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?;
     Ok(if image.width() == width && image.height() == height {
         image.to_rgba8()
     } else {
@@ -2311,13 +2354,77 @@ mod occlusion_tests {
     }
 
     #[test]
+    fn a_special_workspace_target_is_above_the_normal_workspace() {
+        let clients = [
+            client(
+                "0x10",
+                [0, 0],
+                [800, 600],
+                json!({"workspace": {"id": -98}, "focusHistoryID": 0}),
+            ),
+            client("0x20", [0, 0], [300, 300], json!({"floating": true})),
+            client("0x30", [0, 0], [300, 300], json!({"fullscreen": 2})),
+        ];
+        let shown = vec![json!({"activeWorkspace": {"id": 1}, "specialWorkspace": {"id": -98}})];
+        assert!(occluder(&clients, &shown, 0x10, (10.0, 10.0)).is_none());
+    }
+
+    #[test]
+    fn over_a_fullscreen_target_only_pinned_or_allowed_windows_count() {
+        let clients = [
+            client(
+                "0x10",
+                [0, 0],
+                [800, 600],
+                json!({"fullscreen": 2, "focusHistoryID": 0}),
+            ),
+            client("0x20", [0, 0], [300, 300], json!({"floating": true})),
+        ];
+        assert!(occluder(&clients, &monitors(), 0x10, (10.0, 10.0)).is_none());
+        let allowed = [
+            clients[0].clone(),
+            client(
+                "0x20",
+                [0, 0],
+                [300, 300],
+                json!({"floating": true, "allowedOverFullscreen": true}),
+            ),
+        ];
+        assert!(occluder(&allowed, &monitors(), 0x10, (10.0, 10.0)).is_some());
+    }
+
+    #[test]
+    fn never_focused_floating_windows_are_not_more_recent() {
+        let clients = [
+            client(
+                "0x10",
+                [0, 0],
+                [800, 600],
+                json!({"floating": true, "focusHistoryID": 0}),
+            ),
+            client(
+                "0x20",
+                [0, 0],
+                [300, 300],
+                json!({"floating": true, "focusHistoryID": -1}),
+            ),
+        ];
+        assert!(occluder(&clients, &monitors(), 0x10, (10.0, 10.0)).is_none());
+    }
+
+    #[test]
     fn top_layers_cover_points_but_not_the_agent_cursor() {
         let layers = json!({"DP-1": {"levels": {
             "1": [{"namespace": "home", "x": 0, "y": 0, "w": 1920, "h": 1080}],
             "2": [{"namespace": "bar", "x": 0, "y": 0, "w": 78, "h": 1080}],
             "3": [{"namespace": "cua-agent-cursor", "x": 0, "y": 0, "w": 1920, "h": 1080}],
         }}});
-        assert_eq!(top_layer_at(&layers, (10.0, 500.0)).as_deref(), Some("bar"));
+        assert_eq!(
+            top_layer_at(&layers, (10.0, 500.0))
+                .map(|(name, _)| name)
+                .as_deref(),
+            Some("bar")
+        );
         assert_eq!(top_layer_at(&layers, (500.0, 500.0)), None);
     }
 }

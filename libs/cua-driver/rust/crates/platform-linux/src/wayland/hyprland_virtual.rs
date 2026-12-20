@@ -232,13 +232,15 @@ fn run(
         } => {
             let frame = Frame::of(pid, address)?;
             let point = frame.point(*x, *y)?;
-            unobstructed(pid, address, &frame, (*x, *y))?;
+            unobstructed(pid, address, &frame, point)?;
             let button = linux_button(*button).map_err(unsent)?;
             let pointer = pointer(slot)?;
             pointer.move_to(point)?;
             for _ in 0..(*count).max(1) {
-                // Motion and each click can move focus.
+                // Motion (hover can open a layer) and each click can move
+                // focus or cover the point.
                 ready(pid, address)?;
+                unobstructed(pid, address, &frame, point)?;
                 let pressed = pointer.press(button);
                 let released = pointer.release(button);
                 pressed.and(released)?;
@@ -257,10 +259,13 @@ fn run(
             let frame = Frame::of(pid, address)?;
             let (x, y) = point.unwrap_or((frame.width / 2.0, frame.height / 2.0));
             let target = frame.point(x, y)?;
-            unobstructed(pid, address, &frame, (x, y))?;
+            unobstructed(pid, address, &frame, target)?;
             let pointer = pointer(slot)?;
             pointer.move_to(target)?;
-            pointer.scroll(direction, *amount, || ready(pid, address))
+            pointer.scroll(direction, *amount, || {
+                ready(pid, address)?;
+                unobstructed(pid, address, &frame, target)
+            })
         }
         Action::Drag {
             from,
@@ -271,10 +276,11 @@ fn run(
             // window, and the end point must not chase it.
             let frame = Frame::of(pid, address)?;
             let (start, end) = (frame.point(from.0, from.1)?, frame.point(to.0, to.1)?);
-            unobstructed(pid, address, &frame, *from)?;
+            unobstructed(pid, address, &frame, start)?;
             let pointer = pointer(slot)?;
             pointer.move_to(start)?;
             ready(pid, address)?;
+            unobstructed(pid, address, &frame, start)?;
             let moved = pointer.press(BTN_LEFT).and_then(|()| {
                 if let Some(started) = started.take() {
                     let _ = started.send(());
@@ -291,68 +297,89 @@ fn run(
 /// window list shows above the target, or a top or overlay layer surface
 /// whose pixels there are not the target's (the backup check, since
 /// Hyprland reports no layer input regions).
+///
+/// `point` is the whole-pixel point in the layout box the pointer goes to.
 fn unobstructed(pid: u32, address: u64, frame: &Frame, point: (f64, f64)) -> Result<()> {
-    let global = (frame.x + point.0, frame.y + point.1);
+    let (bx, by, _, _) = frame.space;
+    let global = (point.0 + f64::from(bx), point.1 + f64::from(by));
     if let Some(window) = super::hyprland::occluding_window(address, global).map_err(unsent)? {
         return Err(unsent(format!("{window} lies over the point")));
     }
-    let Some(layer) = super::hyprland::covering_layer(global).map_err(unsent)? else {
+    let Some((layer, rect)) = super::hyprland::covering_layer(global).map_err(unsent)? else {
         return Ok(());
     };
     for attempt in 0..2 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(60));
         }
-        if pixels_match(pid, address, frame, point).map_err(unsent)? {
-            return Ok(());
+        match pixels_match(pid, address, frame, global, rect).map_err(unsent)? {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => {
+                return Err(unsent(format!(
+                    "the \"{layer}\" layer may cover the point, and the target is translucent \
+                     there, so its pixels cannot tell"
+                )))
+            }
         }
     }
     Err(unsent(format!("the \"{layer}\" layer covers the point")))
 }
 
-/// Whether the screen shows the target's own pixels at `point`. The patch
-/// lies up and left of the point, so an agent cursor drawn with its tip
-/// there stays out of it.
-fn pixels_match(pid: u32, address: u64, frame: &Frame, point: (f64, f64)) -> Result<bool> {
-    let corner = |at: f64, size: f64| {
-        (at.floor() - f64::from(PATCH)).clamp(0.0, (size - f64::from(PATCH)).max(0.0))
-    };
-    let (px, py) = (corner(point.0, frame.width), corner(point.1, frame.height));
+/// Whether the screen shows the target's own pixels at the global `point`,
+/// or `None` when the target has no opaque pixel there to tell by.
+fn pixels_match(
+    pid: u32,
+    address: u64,
+    frame: &Frame,
+    point: (f64, f64),
+    layer: [f64; 4],
+) -> Result<Option<bool>> {
+    let [lx, ly, lw, lh] = layer;
+    let x = patch_span(point.0, (frame.x, frame.x + frame.width), (lx, lx + lw));
+    let y = patch_span(point.1, (frame.y, frame.y + frame.height), (ly, ly + lh));
     let window =
         image::load_from_memory(&super::hyprland::capture(address, Some(pid))?)?.to_rgba8();
-    let screen = super::hyprland::capture_region(
-        (frame.x + px) as i64,
-        (frame.y + py) as i64,
-        PATCH,
-        PATCH,
-    )?;
-    Ok(patch_difference(&window, (px as u32, py as u32), &screen) <= MAX_PATCH_DIFFERENCE)
+    let screen = super::hyprland::capture_region(x.0 as i64, y.0 as i64, x.1, y.1)?;
+    let corner = ((x.0 - frame.x) as u32, (y.0 - frame.y) as u32);
+    Ok(patch_difference(&window, corner, &screen).map(|d| d <= MAX_PATCH_DIFFERENCE))
+}
+
+/// Start and length on one axis of the patch compared at `at`: it ends at
+/// the point, so it holds the point itself while an agent cursor drawn with
+/// its tip there stays out of the rest, and it lies inside both the window
+/// and the layer, so it shows what covers the point.
+fn patch_span(at: f64, window: (f64, f64), layer: (f64, f64)) -> (f64, u32) {
+    let (low, high) = (window.0.max(layer.0), window.1.min(layer.1));
+    let length = (high - low).clamp(1.0, f64::from(PATCH));
+    let start = (at - length + 1.0).clamp(low, (high - length).max(low));
+    (start, length as u32)
 }
 
 /// Mean RGB difference per channel between `screen` and the same-sized
-/// patch of `window` at `corner`; patch pixels outside `window` count fully.
+/// patch of `window` at `corner`, over the window's opaque pixels only: a
+/// translucent one shows blended with what lies behind it. `None` when the
+/// patch has no opaque window pixel.
 fn patch_difference(
     window: &image::RgbaImage,
     corner: (u32, u32),
     screen: &image::RgbaImage,
-) -> f64 {
+) -> Option<f64> {
     let mut total = 0.0;
     let mut count = 0.0;
     for (x, y, pixel) in screen.enumerate_pixels() {
-        let theirs = window.get_pixel_checked(corner.0 + x, corner.1 + y);
+        let Some(own) = window.get_pixel_checked(corner.0 + x, corner.1 + y) else {
+            continue;
+        };
+        if own[3] < u8::MAX {
+            continue;
+        }
         for channel in 0..3 {
-            total += match theirs {
-                Some(own) => f64::from(own[channel].abs_diff(pixel[channel])),
-                None => 255.0,
-            };
+            total += f64::from(own[channel].abs_diff(pixel[channel]));
             count += 1.0;
         }
     }
-    if count == 0.0 {
-        255.0
-    } else {
-        total / count
-    }
+    (count > 0.0).then(|| total / count)
 }
 
 /// The call's virtual pointer, made on first use.
@@ -763,13 +790,29 @@ mod tests {
         let same = image::RgbaImage::from_fn(PATCH, PATCH, |x, _| {
             image::Rgba([(x as u8 + 5) * 10, 0, 0, 255])
         });
-        assert_eq!(patch_difference(&window, (5, 5), &same), 0.0);
+        assert_eq!(patch_difference(&window, (5, 5), &same), Some(0.0));
         let covered = image::RgbaImage::from_pixel(PATCH, PATCH, image::Rgba([200, 200, 200, 255]));
-        assert!(patch_difference(&window, (5, 5), &covered) > MAX_PATCH_DIFFERENCE);
+        assert!(patch_difference(&window, (5, 5), &covered).unwrap() > MAX_PATCH_DIFFERENCE);
+        let translucent = image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 0, 200]));
+        assert_eq!(patch_difference(&translucent, (5, 5), &covered), None);
+    }
+
+    #[test]
+    fn patches_end_at_the_point_inside_window_and_layer() {
+        // Free space: the 7 pixels up to and including the point.
         assert_eq!(
-            patch_difference(&window, (18, 18), &same) > MAX_PATCH_DIFFERENCE,
-            true
+            patch_span(100.0, (0.0, 800.0), (0.0, 1920.0)),
+            (94.0, PATCH)
         );
+        // A layer starting at the point: the patch moves into it.
+        assert_eq!(
+            patch_span(300.0, (0.0, 800.0), (300.0, 1120.0)),
+            (300.0, PATCH)
+        );
+        // A window edge 3 pixels away: the patch stays inside the window.
+        assert_eq!(patch_span(2.0, (0.0, 800.0), (0.0, 1920.0)), (0.0, PATCH));
+        // A 3 pixel wide overlap: the patch shrinks to it.
+        assert_eq!(patch_span(798.0, (0.0, 800.0), (797.0, 1000.0)), (797.0, 3));
     }
 
     #[test]
