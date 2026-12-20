@@ -917,27 +917,38 @@ fn thread_activation_processed(foreground: HWND) -> bool {
     gui_thread_active_and_focus(foreground).is_some_and(|(active, _)| active == foreground)
 }
 
-/// Whether the foreground thread, which must belong to `target`'s process,
-/// has read every input inserted so far, confirmed through the drain
-/// sentinel within `timeout`. False when it cannot be confirmed: another
-/// process is foreground, its activation is still pending (attaching then
-/// would take it over, cua#8543), or the sentinel was not read in time.
-pub(crate) fn confirm_input_read(target: HWND, timeout: Duration) -> bool {
+/// Confirm that `target`'s own thread, which must hold the foreground, has
+/// read every input inserted so far, through the drain sentinel.
+///
+/// `Ok(false)` when no confirmation could be attempted: another thread is
+/// foreground (its read would prove nothing about the target), the
+/// activation is still pending (attaching then would take it over,
+/// cua#8543), the dispatch was cancelled, or Windows refused the attachment
+/// (UWP frame hosts). Once the sentinel is sent it must be read: a sentinel
+/// left in the queue would later confirm other input falsely, so an unread
+/// one after the keyboard path's 2 s is an `input_delivery_stalled` error.
+pub(crate) fn confirm_input_read(target: HWND) -> Result<bool> {
     let foreground = unsafe { GetForegroundWindow() };
-    let same_process = |hwnd: HWND| unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid
-    };
+    let thread = |hwnd: HWND| unsafe { GetWindowThreadProcessId(hwnd, None) };
     if foreground.0.is_null()
-        || same_process(foreground) != same_process(target)
+        || thread(foreground) != thread(target)
         || !thread_activation_processed(foreground)
+        || Dispatch::current().admit().is_err()
     {
-        return false;
+        return Ok(false);
     }
-    // Windows refuses to attach to some threads (UWP frame hosts); the
-    // caller then keeps its fixed settle.
-    InputQueueAttachment::attach(foreground).is_some_and(|queue| queue.wait_for_drain(timeout))
+    let Some(queue) = InputQueueAttachment::attach(foreground) else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        queue.wait_for_drain(Duration::from_secs(2)),
+        "input_delivery_stalled: Windows did not confirm that the target read the click \
+         within 2000 ms. It was sent and may still take effect; inspect the target before \
+         repeating it. Foreground window now: {}. {}",
+        window_label(unsafe { GetForegroundWindow() }),
+        queue.stall_detail(unsafe { GetForegroundWindow() }),
+    );
+    Ok(true)
 }
 
 fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {

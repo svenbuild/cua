@@ -183,11 +183,8 @@ impl Tool for PressKeyTool {
         // same validation.
 
         // px form: pixel-click to focus, then the key goes to the focused element.
-        // Reuses click's translation + delivery_mode; after it, deliver via the
-        // plain background post path (the focus-click already handled fronting if
-        // foreground), so skip the background_unavailable check + foreground swap
-        // below. Mirrors macOS press_key.
-        // A foreground pixel focus click happens inside the key transaction.
+        // In the foreground the click happens inside the key's own transaction;
+        // in the background the key follows via the plain post path below.
         let mut focus_point = None;
         let px_focus = {
             let px = args.get("x").and_then(|v| v.as_f64());
@@ -343,9 +340,8 @@ impl Tool for PressKeyTool {
             }
         }
         let key_display = key.clone();
-        // Foreground: send_key_synthesized takes the SetForegroundWindow path.
-        // Skipped when px-focus already fronted/clicked the target — the key then
-        // goes via the plain background post path below.
+        // Foreground: send_key_synthesized takes the SetForegroundWindow path,
+        // with a foreground px-focus click inside it.
         if (!px_focus || focus_point.is_some()) && delivery == DeliveryMode::Foreground {
             let focus_target = elem_idx.map(|idx| {
                 let point = admitted.as_ref().map(|element| element.center);

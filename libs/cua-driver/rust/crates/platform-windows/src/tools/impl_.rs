@@ -1100,6 +1100,13 @@ pub(crate) async fn focus_by_pixel(
         if let Some(refusal) = prepare_pixel_click(pid, hwnd, &key, point, "focus click").await {
             return Err(refusal);
         }
+        crate::overlay::send_command(
+            key,
+            cursor_overlay::OverlayCommand::ClickPulse {
+                x: f64::from(point.0),
+                y: f64::from(point.1),
+            },
+        );
         return Ok(Some(point));
     }
     let focus = ClickTool {

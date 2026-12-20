@@ -865,13 +865,23 @@ fn send_click_synthesized_mods_impl(
         // Retained-mode frameworks establish capture/focus on mouse-down and can
         // lose the click if the real cursor is warped away while those queued
         // messages are still being dispatched. A desktop click restores nothing.
-        if mode == ClickMode::Window
-            && !crate::input::keyboard::confirm_input_read(target, Duration::from_millis(250))
-        {
-            // Cursor restoration can move a queued click. A repaint is
-            // insufficient evidence of button-up consumption on Win32, so
-            // without a read confirmation keep the fixed settle.
-            sleep(Duration::from_millis(120));
+        // Cursor restoration can move a queued click. A repaint is
+        // insufficient evidence of button-up consumption on Win32, so without
+        // a read confirmation keep the fixed settle. Held modifiers skip the
+        // confirmation: attaching resets the shared key state the target may
+        // still read with the button-up.
+        let mut unread = None;
+        if mode == ClickMode::Window {
+            let read = if modifiers.is_empty() {
+                crate::input::keyboard::confirm_input_read(target)
+            } else {
+                Ok(false)
+            };
+            match read {
+                Ok(true) => {}
+                Ok(false) => sleep(Duration::from_millis(120)),
+                Err(error) => unread = Some(error),
+            }
         }
         if !was_topmost && !activate {
             let _ = SetWindowPos(
@@ -909,6 +919,9 @@ fn send_click_synthesized_mods_impl(
             }
         }
         drop(noactivate);
+        if let Some(error) = unread {
+            return Err(error);
+        }
         if !sent_ok {
             bail!(
                 "SendInput inserted fewer modifier or mouse events than expected for the \
@@ -917,8 +930,8 @@ fn send_click_synthesized_mods_impl(
         }
         if activate {
             // A confirmed read can come back while Windows is still switching
-            // the foreground (it reads 0 then), so give it the keyboard path's
-            // 250 ms to settle instead of judging the first reading.
+            // the foreground (it reads 0 then). Wait out only that null
+            // reading; any real window is judged at once.
             let foreground_target =
                 foreground_target.expect("foreground target captured before input");
             let matches = |hwnd: HWND| {
@@ -931,7 +944,7 @@ fn send_click_synthesized_mods_impl(
             let actual = cua_driver_core::desktop_state::desktop()
                 .until(deadline, |_| {
                     let actual = GetForegroundWindow();
-                    matches(actual).then_some(actual)
+                    (!actual.0.is_null()).then_some(actual)
                 })
                 .unwrap_or_else(|| GetForegroundWindow());
             if !matches(actual) {
