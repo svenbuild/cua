@@ -956,22 +956,28 @@ pub(crate) fn confirm_input_read(target: HWND) -> Result<bool> {
     match queue.drain(Duration::from_secs(2)) {
         Drain::Read => Ok(true),
         Drain::NotInserted => Ok(false),
-        Drain::Unread => {
+        drain @ (Drain::Unread | Drain::Partial) => {
             use windows::Win32::UI::Input::KeyboardAndMouse::{
                 GetKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
             };
-            // While attached the shared key state shows whether the target
-            // already took the button-up and is only busy in its handler.
-            let busy = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            // The attached key state changes only as the target reads input,
+            // so a button still down proves it read the press but not the
+            // release. All buttons up proves nothing.
+            let half_read = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
                 .iter()
-                .all(|button| unsafe { GetKeyState(button.0 as i32) } >= 0);
+                .any(|button| unsafe { GetKeyState(button.0 as i32) } < 0);
             let now = unsafe { GetForegroundWindow() };
             Err(ClickUnread(format!(
-                "input_delivery_stalled: Windows did not confirm within 2000 ms that the target \
-                 read the click{}. It was sent and may still take effect; inspect the target \
-                 before repeating it. Foreground window now: {}. {}",
-                if busy {
-                    " (it took the button-up and is still busy handling it)"
+                "input_delivery_stalled: Windows did not confirm that the target read the \
+                 click{}{}. It was sent and may still take effect; inspect the target before \
+                 repeating it. Foreground window now: {}. {}",
+                if drain == Drain::Partial {
+                    " (Windows took only part of the read check)"
+                } else {
+                    " within 2000 ms"
+                },
+                if half_read {
+                    "; it read the button press but not the release"
                 } else {
                     ""
                 },
@@ -1162,6 +1168,7 @@ const DRAIN_SENTINEL_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 enum Drain {
     Read,
     NotInserted,
+    Partial,
     Unread,
 }
 
@@ -1463,7 +1470,7 @@ impl InputQueueAttachment {
         }
         if sent as usize != sentinel.len() {
             let _ = unsafe { SendInput(&sentinel[1..], std::mem::size_of::<INPUT>() as i32) };
-            return Drain::Unread;
+            return Drain::Partial;
         }
         let deadline = Instant::now() + timeout;
         loop {
