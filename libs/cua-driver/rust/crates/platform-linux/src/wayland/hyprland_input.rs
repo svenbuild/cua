@@ -174,7 +174,14 @@ pub(crate) fn scroll_actions(
 
 /// Cancellation belongs to one invocation, never to its session's next call.
 #[derive(Clone, Default)]
-pub(crate) struct ActionCancellation(Arc<AtomicBool>);
+pub(crate) struct ActionCancellation(Arc<Cancellation>);
+
+#[derive(Default)]
+pub(crate) struct Cancellation {
+    cancelled: AtomicBool,
+    /// Input actions abandoned the moment the invocation is cancelled.
+    actions: std::sync::Mutex<Vec<Arc<crate::input::action::Action>>>,
+}
 
 pub(crate) struct CancelOnDrop(ActionCancellation);
 
@@ -184,12 +191,23 @@ impl ActionCancellation {
         (CancelOnDrop(cancellation.clone()), cancellation)
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+    /// Abandon `action` when this invocation is cancelled, or now if it
+    /// already is, so no further input of it reaches the compositor.
+    pub(crate) fn abandon_on_cancel(&self, action: Arc<crate::input::action::Action>) {
+        let mut actions = self
+            .0
+            .actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.cancelled.load(Ordering::Acquire) {
+            action.abandon();
+        } else {
+            actions.push(action);
+        }
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        if self.0.load(Ordering::Acquire) {
+        if self.0.cancelled.load(Ordering::Acquire) {
             return Err(ActionCancelled.into());
         }
         Ok(())
@@ -198,7 +216,16 @@ impl ActionCancellation {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0 .0.store(true, Ordering::Release);
+        let cancellation = &self.0 .0;
+        let actions = {
+            let mut actions = cancellation
+                .actions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cancellation.cancelled.store(true, Ordering::Release);
+            std::mem::take(&mut *actions)
+        };
+        actions.iter().for_each(|action| action.abandon());
     }
 }
 

@@ -3620,8 +3620,13 @@ pub(crate) fn spawn_isolated_hyprland(
     )
     .map_err(|refusal| isolated_hyprland_refusal(refusal.message()))?;
     let (guard, cancellation) = crate::wayland::hyprland_input::ActionCancellation::invocation();
+    // The worker keeps the call's desktop lease until it exits, so input it
+    // still sends after a cancelled caller (a button release) ends before the
+    // next desktop action starts.
+    let lease = cua_driver_core::tool::DesktopLease::current();
     let dispatch = tokio::task::spawn_blocking(move || {
         let _lifecycle = lifecycle;
+        let _lease = lease;
         work(cancellation)
     });
     Ok((guard, dispatch))

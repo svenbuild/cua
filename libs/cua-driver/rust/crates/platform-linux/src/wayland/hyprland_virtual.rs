@@ -19,8 +19,6 @@
 //! Opt-in: `CUA_DRIVER_RS_HYPRLAND_VIRTUAL_INPUT=1`, used only while the
 //! plugin's input sockets are absent.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -104,7 +102,7 @@ pub(crate) fn execute(
     mut started: Option<tokio::sync::oneshot::Sender<()>>,
     cancellation: &ActionCancellation,
 ) -> Result<Value> {
-    if let Err(error) = preflight(pid, address) {
+    if let Err(error) = cancellation.check().and_then(|()| preflight(pid, address)) {
         return Ok(refusal(format!("{error:#}; nothing was sent")));
     }
     let gestures: u64 = actions
@@ -118,7 +116,7 @@ pub(crate) fn execute(
         POINTER_BUDGET + Duration::from_millis(gestures),
         cancellation,
     );
-    let mut pointer = None;
+    let mut pointer: Option<Pointer> = None;
     for (done, action) in actions.iter().enumerate() {
         if let Err(error) = cancellation.check().and_then(|()| ready(pid, address)) {
             return Ok(match done {
@@ -126,9 +124,13 @@ pub(crate) fn execute(
                 _ => partial(done, format!("stopped after {done} actions: {error:#}")),
             });
         }
+        let events = pointer.as_ref().map_or(0, |pointer| pointer.events);
         if let Err(error) = run(action, pid, address, &mut pointer, &mut started) {
-            return Ok(match (done, error_code(&error)) {
-                (0, Some(_)) => refusal(format!("{error:#}")),
+            // A coded error means nothing went out only if this action sent
+            // no pointer event either; a key press reports its own.
+            let sent = pointer.as_ref().map_or(0, |pointer| pointer.events) != events;
+            return Ok(match (done, error_code(&error), sent) {
+                (0, Some(_), false) => refusal(format!("{error:#}")),
                 _ => partial(
                     done,
                     format!("action {} may have gone out: {error:#}", done + 1),
@@ -149,7 +151,7 @@ pub(crate) fn execute_text(
     text: &str,
     cancellation: &ActionCancellation,
 ) -> Result<Value> {
-    if let Err(error) = preflight(pid, address).and_then(|()| cancellation.check()) {
+    if let Err(error) = cancellation.check().and_then(|()| preflight(pid, address)) {
         return Ok(refusal(format!("{error:#}; nothing was typed")));
     }
     let budget = call_budget(text.chars().count()) + REPORT_MARGIN;
@@ -183,48 +185,19 @@ fn typed_count(detail: &str) -> usize {
 
 /// An error raised before anything was sent.
 fn unsent(detail: impl std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!("{CODE_UNAVAILABLE}: {detail}")
+    anyhow::anyhow!("{CODE_UNAVAILABLE}: {detail:#}")
 }
 
-/// An input action bound to this thread for `budget`, abandoned once the
-/// call's cancellation fires: the keyboard session and pointer sends stop
-/// with the call instead of typing on after it.
-struct BoundAction {
-    _bound: crate::input::action::Bound,
-    done: Arc<AtomicBool>,
-    watcher: Option<std::thread::JoinHandle<()>>,
-}
+/// An input action bound to this thread for `budget` and abandoned the
+/// moment the call's cancellation fires: the keyboard session and pointer
+/// sends stop with the call instead of typing on after it.
+struct BoundAction(#[allow(dead_code)] crate::input::action::Bound);
 
 impl BoundAction {
     fn new(budget: Duration, cancellation: &ActionCancellation) -> Self {
         let action = crate::input::action::Action::new(budget);
-        let done = Arc::new(AtomicBool::new(false));
-        let watcher = {
-            let (action, done, cancellation) = (action.clone(), done.clone(), cancellation.clone());
-            std::thread::spawn(move || {
-                while !done.load(Ordering::Acquire) {
-                    if cancellation.is_cancelled() {
-                        action.abandon();
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            })
-        };
-        Self {
-            _bound: crate::input::action::bind(action),
-            done,
-            watcher: Some(watcher),
-        }
-    }
-}
-
-impl Drop for BoundAction {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        if let Some(watcher) = self.watcher.take() {
-            let _ = watcher.join();
-        }
+        cancellation.abandon_on_cancel(action.clone());
+        Self(crate::input::action::bind(action))
     }
 }
 
@@ -257,12 +230,11 @@ fn run(
             let button = linux_button(*button).map_err(unsent)?;
             let pointer = pointer(slot)?;
             pointer.move_to(point)?;
-            for press in 0..(*count).max(1) {
-                if press > 0 {
-                    ready(pid, address)?;
-                }
-                let pressed = pointer.button(button, ButtonState::Pressed);
-                let released = pointer.button(button, ButtonState::Released);
+            for _ in 0..(*count).max(1) {
+                // Motion and each click can move focus.
+                ready(pid, address)?;
+                let pressed = pointer.press(button);
+                let released = pointer.release(button);
                 pressed.and(released)?;
             }
             Ok(())
@@ -280,7 +252,7 @@ fn run(
             let (x, y) = point.unwrap_or((frame.width / 2.0, frame.height / 2.0));
             let pointer = pointer(slot)?;
             pointer.move_to(frame.point(x, y)?)?;
-            pointer.scroll(direction, *amount)
+            pointer.scroll(direction, *amount, || ready(pid, address))
         }
         Action::Drag {
             from,
@@ -293,15 +265,14 @@ fn run(
             let (start, end) = (frame.point(from.0, from.1)?, frame.point(to.0, to.1)?);
             let pointer = pointer(slot)?;
             pointer.move_to(start)?;
-            let moved = pointer
-                .button(BTN_LEFT, ButtonState::Pressed)
-                .and_then(|()| {
-                    if let Some(started) = started.take() {
-                        let _ = started.send(());
-                    }
-                    drag_path(pointer, start, end, *duration_ms)
-                });
-            let released = pointer.button(BTN_LEFT, ButtonState::Released);
+            ready(pid, address)?;
+            let moved = pointer.press(BTN_LEFT).and_then(|()| {
+                if let Some(started) = started.take() {
+                    let _ = started.send(());
+                }
+                drag_path(pointer, start, end, *duration_ms)
+            });
+            let released = pointer.release(BTN_LEFT);
             moved.and(released)
         }
     }
@@ -466,6 +437,9 @@ struct Pointer {
     extent: (u32, u32),
     /// Buttons pressed and not yet released, released on drop.
     held: Vec<u32>,
+    /// Events handed to the compositor, so a caller can tell whether a
+    /// failed action sent anything.
+    events: usize,
 }
 
 impl Pointer {
@@ -497,6 +471,7 @@ impl Pointer {
             device,
             extent: (width, height),
             held: Vec::new(),
+            events: 0,
         })
     }
 
@@ -512,34 +487,50 @@ impl Pointer {
             device.motion_absolute(super::event_time_ms(), x as u32, y as u32, width, height);
             device.frame();
         })?;
+        self.events += 1;
         self.roundtrip()
     }
 
-    /// Press or release `button`. A press goes out only while the call is
-    /// live; a release always does, and a press counts as held from the
-    /// moment it is attempted.
-    fn button(&mut self, button: u32, state: ButtonState) -> Result<()> {
-        let device = &self.device;
-        let send = || {
-            device.button(super::event_time_ms(), button, state);
+    /// Press `button` while the call is live. It counts as held from the
+    /// moment it is handed to the compositor.
+    fn press(&mut self, button: u32) -> Result<()> {
+        let (device, held) = (&self.device, &mut self.held);
+        crate::input::action::admit(|| {
+            held.push(button);
+            device.button(super::event_time_ms(), button, ButtonState::Pressed);
             device.frame();
-        };
-        if state == ButtonState::Pressed {
-            let held = &mut self.held;
-            crate::input::action::admit(|| {
-                held.push(button);
-                send();
-            })?;
-        } else {
-            send();
-            self.held.retain(|held| *held != button);
+        })?;
+        self.events += 1;
+        self.settle()
+    }
+
+    /// Release `button` if this pointer holds it. Cleanup: it goes out even
+    /// after the call ended.
+    fn release(&mut self, button: u32) -> Result<()> {
+        if !self.held.contains(&button) {
+            return Ok(());
         }
+        self.device
+            .button(super::event_time_ms(), button, ButtonState::Released);
+        self.device.frame();
+        self.held.retain(|held| *held != button);
+        self.events += 1;
+        self.settle()
+    }
+
+    fn settle(&mut self) -> Result<()> {
         self.roundtrip()?;
         crate::interaction::pause(Duration::from_millis(15));
         Ok(())
     }
 
-    fn scroll(&mut self, direction: &str, amount: usize) -> Result<()> {
+    /// Scroll `amount` wheel detents, each only once `still_ready` admits it.
+    fn scroll(
+        &mut self,
+        direction: &str,
+        amount: usize,
+        still_ready: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         let (axis, sign) = match direction {
             "up" => (Axis::VerticalScroll, -1),
             "down" => (Axis::VerticalScroll, 1),
@@ -548,12 +539,14 @@ impl Pointer {
             other => bail!("unsupported scroll direction '{other}'"),
         };
         for _ in 0..amount.max(1) {
+            still_ready()?;
             let device = &self.device;
             crate::input::action::admit(|| {
                 device.axis_source(AxisSource::Wheel);
                 device.axis_discrete(super::event_time_ms(), axis, 15.0 * f64::from(sign), sign);
                 device.frame();
             })?;
+            self.events += 1;
             self.roundtrip()?;
             crate::interaction::pause(Duration::from_millis(10));
         }
@@ -671,6 +664,19 @@ mod tests {
         type_text_on::<Focused>(Some(1), "/help Zürich Äpfel yz €@ 123\n").unwrap();
         press_on::<Focused>(Some(1), &["ctrl".to_owned()], "a").unwrap();
         type_text_on::<Focused>(Some(1), "!Ende\n").unwrap();
+    }
+
+    #[test]
+    fn cancelling_abandons_bound_actions_at_once() {
+        let (guard, cancellation) = ActionCancellation::invocation();
+        let action = crate::input::action::Action::new(Duration::from_secs(60));
+        cancellation.abandon_on_cancel(action.clone());
+        assert!(!action.is_abandoned());
+        drop(guard);
+        assert!(action.is_abandoned());
+        let late = crate::input::action::Action::new(Duration::from_secs(60));
+        cancellation.abandon_on_cancel(late.clone());
+        assert!(late.is_abandoned());
     }
 
     #[test]
