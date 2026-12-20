@@ -42,6 +42,9 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(600);
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Time a layer over the point gets to react to the pointer arriving (a
+/// panel that slides in or raises itself on hover) before it is judged.
+const LAYER_SETTLE: Duration = Duration::from_millis(200);
 /// Side of the square compared when a layer surface may cover a point.
 const PATCH: u32 = 7;
 /// Largest mean RGB difference, per channel, of a patch still seen as the
@@ -273,7 +276,9 @@ fn run(
             duration_ms,
         } => {
             // One frame for the whole gesture: dragging a title bar moves the
-            // window, and the end point must not chase it.
+            // window, and the end point must not chase it. The end point is
+            // not checked for covers: the press grab keeps the motion at the
+            // target, but a drag-and-drop drop goes to the surface under it.
             let frame = Frame::of(pid, address)?;
             let (start, end) = (frame.point(from.0, from.1)?, frame.point(to.0, to.1)?);
             no_window_over(address, &frame, start)?;
@@ -294,7 +299,7 @@ fn run(
 }
 
 /// Layer surfaces over a point, as Hyprland reported them.
-type Layers = Vec<(String, [f64; 4])>;
+type Layers = Vec<super::hyprland::CoveringLayer>;
 
 /// The global logical point of the layout-box `point`.
 fn global(frame: &Frame, point: (f64, f64)) -> (f64, f64) {
@@ -318,14 +323,23 @@ fn no_window_over(address: u64, frame: &Frame, point: (f64, f64)) -> Result<()> 
 fn unobstructed(pid: u32, address: u64, frame: &Frame, point: (f64, f64)) -> Result<Layers> {
     no_window_over(address, frame, point)?;
     let global = global(frame, point);
+    if super::hyprland::covering_layers(global)
+        .map_err(unsent)?
+        .is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    std::thread::sleep(LAYER_SETTLE);
+    no_window_over(address, frame, point)?;
     let layers = super::hyprland::covering_layers(global).map_err(unsent)?;
-    let Some((layer, _)) = layers.first() else {
+    let Some(first) = layers.first() else {
         return Ok(layers);
     };
+    let layer = &first.namespace;
     // The patch must lie under every covering layer to show what covers it.
     let rect = layers
         .iter()
-        .map(|(_, rect)| *rect)
+        .map(|layer| layer.rect)
         .reduce(|[ax, ay, aw, ah], [bx, by, bw, bh]| {
             let (x, y) = (ax.max(bx), ay.max(by));
             [x, y, (ax + aw).min(bx + bw) - x, (ay + ah).min(by + bh) - y]
@@ -366,7 +380,7 @@ fn still_clear(
         return Err(unsent("the layers over the point changed"));
     }
     let (x, y) = super::hyprland::cursor_position().map_err(unsent)?;
-    if (x - global.0).abs() > 1.0 || (y - global.1).abs() > 1.0 {
+    if (x - global.0).abs() > 0.5 || (y - global.1).abs() > 0.5 {
         return Err(unsent("the pointer moved away from the point"));
     }
     Ok(())
@@ -388,7 +402,8 @@ fn pixels_match(
         image::load_from_memory(&super::hyprland::capture(address, Some(pid))?)?.to_rgba8();
     let screen = super::hyprland::capture_region(x.0 as i64, y.0 as i64, x.1, y.1)?;
     let corner = ((x.0 - frame.x) as u32, (y.0 - frame.y) as u32);
-    Ok(patch_difference(&window, corner, &screen).map(|d| d <= MAX_PATCH_DIFFERENCE))
+    let at = ((point.0 - x.0) as u32, (point.1 - y.0) as u32);
+    Ok(patch_difference(&window, corner, &screen, at).map(|d| d <= MAX_PATCH_DIFFERENCE))
 }
 
 /// Start and length on one axis of the patch compared at `at`: it ends at
@@ -405,12 +420,17 @@ fn patch_span(at: f64, window: (f64, f64), layer: (f64, f64)) -> (f64, u32) {
 /// Mean RGB difference per channel between `screen` and the same-sized
 /// patch of `window` at `corner`, over the window's opaque pixels only: a
 /// translucent one shows blended with what lies behind it. `None` when the
-/// patch has no opaque window pixel.
+/// window pixel at `at` (the point, within the patch) is not opaque, so the
+/// point itself cannot be judged.
 fn patch_difference(
     window: &image::RgbaImage,
     corner: (u32, u32),
     screen: &image::RgbaImage,
+    at: (u32, u32),
 ) -> Option<f64> {
+    if window.get_pixel_checked(corner.0 + at.0, corner.1 + at.1)?[3] < u8::MAX {
+        return None;
+    }
     let mut total = 0.0;
     let mut count = 0.0;
     for (x, y, pixel) in screen.enumerate_pixels() {
@@ -587,8 +607,9 @@ struct Pointer {
     extent: (u32, u32),
     /// Buttons pressed and not yet released, released on drop.
     held: Vec<u32>,
-    /// Events handed to the compositor, so a caller can tell whether a
-    /// failed action sent anything.
+    /// Button and wheel events handed to the compositor, so a caller can
+    /// tell whether a failed action did anything. Motion alone presses
+    /// nothing in the target.
     events: usize,
 }
 
@@ -637,7 +658,6 @@ impl Pointer {
             device.motion_absolute(super::event_time_ms(), x as u32, y as u32, width, height);
             device.frame();
         })?;
-        self.events += 1;
         self.roundtrip()
     }
 
@@ -836,11 +856,28 @@ mod tests {
         let same = image::RgbaImage::from_fn(PATCH, PATCH, |x, _| {
             image::Rgba([(x as u8 + 5) * 10, 0, 0, 255])
         });
-        assert_eq!(patch_difference(&window, (5, 5), &same), Some(0.0));
+        assert_eq!(patch_difference(&window, (5, 5), &same, (0, 0)), Some(0.0));
         let covered = image::RgbaImage::from_pixel(PATCH, PATCH, image::Rgba([200, 200, 200, 255]));
-        assert!(patch_difference(&window, (5, 5), &covered).unwrap() > MAX_PATCH_DIFFERENCE);
+        assert!(
+            patch_difference(&window, (5, 5), &covered, (0, 0)).unwrap() > MAX_PATCH_DIFFERENCE
+        );
         let translucent = image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 0, 200]));
-        assert_eq!(patch_difference(&translucent, (5, 5), &covered), None);
+        assert_eq!(
+            patch_difference(&translucent, (5, 5), &covered, (0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_translucent_point_cannot_be_judged() {
+        let mut window = image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 10, 10, 255]));
+        window.put_pixel(11, 11, image::Rgba([10, 10, 10, 128]));
+        let screen = image::RgbaImage::from_pixel(PATCH, PATCH, image::Rgba([10, 10, 10, 255]));
+        assert_eq!(patch_difference(&window, (5, 5), &screen, (6, 6)), None);
+        assert_eq!(
+            patch_difference(&window, (5, 5), &screen, (0, 0)),
+            Some(0.0)
+        );
     }
 
     #[test]

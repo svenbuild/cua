@@ -892,9 +892,10 @@ pub fn occluding_window(address: u64, point: (f64, f64)) -> Result<Option<String
 /// an earlier one. A target that is gone or no longer holds the point is
 /// refused too.
 ///
-/// Not covered: popups and tooltips of other clients (they lie outside
-/// their parent's rectangle) and a floating dialog Hyprland keeps over a
-/// fullscreen window it was created over (not reported).
+/// Not covered: popups and tooltips of other clients and of layer surfaces
+/// (such as a tray menu; they lie outside their parent's rectangle), and a
+/// floating dialog Hyprland keeps over a fullscreen window it was created
+/// over (not reported).
 fn occluder(
     clients: &[serde_json::Value],
     monitors: &[serde_json::Value],
@@ -981,25 +982,39 @@ fn occluder(
 /// rectangle (x, y, width, height) of each. Hyprland does not report a
 /// layer's input region, so a covering layer may still let the point
 /// through: callers decide by comparing pixels.
-pub fn covering_layers(point: (f64, f64)) -> Result<Vec<(String, [f64; 4])>> {
+pub fn covering_layers(point: (f64, f64)) -> Result<Vec<CoveringLayer>> {
     let layers: serde_json::Value = query("j/layers")?;
     Ok(top_layers_at(&layers, point))
 }
 
-fn top_layers_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Vec<(String, [f64; 4])> {
+/// A top or overlay layer surface over a point. A layer that moves between
+/// levels (a panel raising itself on hover) or is replaced compares unequal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoveringLayer {
+    pub namespace: String,
+    /// Global logical x, y, width, height.
+    pub rect: [f64; 4],
+    pub level: &'static str,
+    pub address: String,
+}
+
+fn top_layers_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Vec<CoveringLayer> {
     let Some(monitors) = layers.as_object() else {
         return Vec::new();
     };
     monitors
         .values()
         .flat_map(|monitor| {
-            ["2", "3"]
-                .into_iter()
-                .filter_map(move |level| monitor["levels"][level].as_array())
-                .flatten()
+            ["2", "3"].into_iter().flat_map(move |level| {
+                monitor["levels"][level]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |layer| (level, layer))
+            })
         })
-        .filter(|layer| layer["namespace"] != super::overlay::AGENT_CURSOR_LAYER)
-        .filter_map(|layer| {
+        .filter(|(_, layer)| layer["namespace"] != super::overlay::AGENT_CURSOR_LAYER)
+        .filter_map(|(level, layer)| {
             let rect = [
                 layer["x"].as_f64()?,
                 layer["y"].as_f64()?,
@@ -1007,8 +1022,14 @@ fn top_layers_at(layers: &serde_json::Value, (x, y): (f64, f64)) -> Vec<(String,
                 layer["h"].as_f64()?,
             ];
             let [lx, ly, w, h] = rect;
-            (w > 1.0 && h > 1.0 && (lx..lx + w).contains(&x) && (ly..ly + h).contains(&y))
-                .then(|| (layer["namespace"].as_str().unwrap_or("").to_owned(), rect))
+            (w > 1.0 && h > 1.0 && (lx..lx + w).contains(&x) && (ly..ly + h).contains(&y)).then(
+                || CoveringLayer {
+                    namespace: layer["namespace"].as_str().unwrap_or("").to_owned(),
+                    rect,
+                    level,
+                    address: layer["address"].as_str().unwrap_or("").to_owned(),
+                },
+            )
         })
         .collect()
 }
@@ -2481,6 +2502,20 @@ mod occlusion_tests {
     }
 
     #[test]
+    fn a_layer_raised_to_overlay_compares_unequal() {
+        let at = |level: &str| {
+            json!({"DP-1": {"levels": {
+                level: [{"namespace": "deck", "address": "0x1", "x": 0, "y": 0, "w": 820, "h": 360}],
+            }}})
+        };
+        let (top, overlay) = (at("2"), at("3"));
+        assert_ne!(
+            top_layers_at(&top, (10.0, 10.0)),
+            top_layers_at(&overlay, (10.0, 10.0))
+        );
+    }
+
+    #[test]
     fn top_layers_cover_points_but_not_the_agent_cursor() {
         let layers = json!({"DP-1": {"levels": {
             "1": [{"namespace": "home", "x": 0, "y": 0, "w": 1920, "h": 1080}],
@@ -2490,7 +2525,7 @@ mod occlusion_tests {
         let names = |point| -> Vec<String> {
             top_layers_at(&layers, point)
                 .into_iter()
-                .map(|(name, _)| name)
+                .map(|layer| layer.namespace)
                 .collect()
         };
         assert_eq!(names((10.0, 500.0)), ["bar"]);
