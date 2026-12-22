@@ -1469,7 +1469,8 @@ mod tests {
     }
 
     /// Time of the occlusion check, as first written and now, in turn, and of
-    /// a whole page snapshot, each after Chrome has answered. `CUA_PAGE` names
+    /// a whole page snapshot, each after Chrome has answered, and of the copies
+    /// a snapshot and an action on it made before. `CUA_PAGE` names
     /// a JSON file with Chrome's answers for a real page (`dom`, `snapshot`,
     /// `metrics`, `ax`) to use in place of the generated ones:
     /// `cargo test -p cua-driver-core --release --lib snapshot_time -- --ignored --nocapture`
@@ -1494,7 +1495,9 @@ mod tests {
         for page in pages {
             let (nodes, dom, layout) = page.before_occlusion();
             let rules: [Rule; 2] = [occlusion_of_every_pair, apply_page_occlusion];
-            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+            let viewport = parse_viewport(&page.metrics);
+            let document = compose_accessibility_tree(&page.ax, &dom, &layout, &viewport, frame());
+            let mut samples = [const { Vec::new() }; 5];
             for turn in 0..10 {
                 let mut results = [Vec::new(), Vec::new()];
                 for which in [turn % 2, 1 - turn % 2] {
@@ -1508,22 +1511,34 @@ mod tests {
                 let start = std::time::Instant::now();
                 std::hint::black_box(page.before_occlusion());
                 samples[2].push(start.elapsed().as_secs_f64() * 1e3);
+                // Copies made before: of each answer, of the DOM once more,
+                // and of the stored page at each lookup of its target.
+                let start = std::time::Instant::now();
+                let answers = (page.dom.clone(), page.snapshot.clone(), page.ax.clone());
+                std::hint::black_box((answers, page.dom.clone()));
+                samples[3].push(start.elapsed().as_secs_f64() * 1e3);
+                let start = std::time::Instant::now();
+                std::hint::black_box(document.clone());
+                samples[4].push(start.elapsed().as_secs_f64() * 1e3);
             }
-            let [old, new, whole] = samples.map(|mut samples| {
+            let [old, new, whole, answers, stored] = samples.map(|mut samples| {
                 samples.sort_by(f64::total_cmp);
                 (samples[5], samples[9])
             });
             let visible = |node: &&SemanticNode| node.visibility == BrowserVisibility::InViewport;
             println!(
                 "{} boxes, {} nodes in view: occlusion median {:.1} -> {:.1} ms, \
-                 slowest {:.1} -> {:.1} ms; whole snapshot now {:.1} ms",
+                 slowest {:.1} -> {:.1} ms; whole snapshot now {:.1} ms; \
+                 copies no longer made: answers {:.1} ms, stored page {:.1} ms per lookup",
                 layout.nodes.len(),
                 nodes.iter().filter(visible).count(),
                 old.0,
                 new.0,
                 old.1,
                 new.1,
-                whole.0
+                whole.0,
+                answers.0,
+                stored.0
             );
         }
     }

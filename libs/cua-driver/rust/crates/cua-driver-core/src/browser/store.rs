@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -179,7 +179,8 @@ pub struct SnapshotRecord {
     pub url: String,
     /// index → entry; the external ref is `p<id>:<index>`.
     pub refs: HashMap<u32, RefEntry>,
-    pub(crate) semantic: Option<SemanticDocument>,
+    /// Shared, because each lookup of the target copies its records.
+    pub(crate) semantic: Option<Arc<SemanticDocument>>,
     pub(crate) semantic_root_identity: Option<FrameIdentity>,
     pub(crate) continuations: HashMap<String, SemanticContinuation>,
 }

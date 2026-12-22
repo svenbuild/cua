@@ -240,7 +240,7 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
             Message::Close(_) => break,
             _ => continue,
         };
-        let v: Value = match decode_frame(&text) {
+        let mut v: Value = match decode_frame(&text) {
             Ok(v) => v,
             Err(reason) => {
                 // Fail the caller now; a dropped reply would leave it waiting
@@ -266,7 +266,8 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
                         .unwrap_or("unknown CDP error")
                         .to_owned(),
                 },
-                None => CallOutcome::Result(v.get("result").cloned().unwrap_or(Value::Null)),
+                // Moved, not copied: a page's DOM or layout is megabytes.
+                None => CallOutcome::Result(v.get_mut("result").map_or(Value::Null, Value::take)),
             };
             let _ = tx.send(outcome);
         } else if let Some(method) = v.get("method").and_then(Value::as_str) {
