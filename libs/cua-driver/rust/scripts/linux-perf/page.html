@@ -1,0 +1,17 @@
+<!doctype html>
+<title>Cua perf page</title>
+<!-- A generated page for bench.py --app "chromium ... page.html": fixed seed, no network. -->
+<body><h1>Orders</h1><div id="app"></div>
+<script>
+let seed = 42;
+const next = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+const words = "alpha bravo charlie delta echo foxtrot golf hotel india juliett".split(" ");
+const text = (n) => Array.from({ length: n }, () => words[next(words.length)]).join(" ");
+let html = "";
+for (let row = 0; row < 60; row++) {
+  html += `<div><div><div><label for="i${row}">${text(2)}</label>
+    <input id="i${row}" value="${text(2)}"><button>${text(1)}</button>
+    <a href="#${row}">${text(2)}</a><input type="checkbox" aria-label="${text(1)}"></div></div></div>`;
+}
+document.getElementById("app").innerHTML = html;
+</script>
