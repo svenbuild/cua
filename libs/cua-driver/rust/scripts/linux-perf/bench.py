@@ -294,6 +294,16 @@ def received(env):
         return events.read().splitlines()
 
 
+def settle(env, seen):
+    """Wait until the application has acted on all input. A busy one may do so well after the
+    driver's answer, and long text keeps it busy. `seen` events were there before the call."""
+    until = time.time() + 0.5
+    while time.time() < until:
+        time.sleep(0.01)
+        if len(received(env)) > seen:
+            seen, until = len(received(env)), time.time() + 0.2
+
+
 def measure(case, selected, drivers, address, env, options):
     """Take turns calling `case` on every driver. Returns the report row."""
     tool, before, build = selected
@@ -312,8 +322,12 @@ def measure(case, selected, drivers, address, env, options):
         cpu_after, faults_after = driver.work()
         return elapsed, cpu_after - cpu, faults_after - faults, result
 
-    first = {driver.name: call(driver)[0]
-             for driver in (reversed(drivers) if options.swap else drivers)}
+    first = {}
+    for driver in reversed(drivers) if options.swap else drivers:
+        before_call = len(received(env))
+        first[driver.name] = call(driver)[0]
+        if before:
+            settle(env, before_call)
     if case == "tree_blind":
         # A window counts as one without a tree once it is still empty 5 s later.
         time.sleep(6)
@@ -329,11 +343,7 @@ def measure(case, selected, drivers, address, env, options):
             before_call = len(received(env))
             samples[driver.name].append(call(driver))
             if before:
-                # A busy application may act on the input well after the answer.
-                until = time.time() + 0.5
-                while len(received(env)) == before_call and time.time() < until:
-                    time.sleep(0.005)
-                time.sleep(0.05)
+                settle(env, before_call)
             effects = received(env)[before_call:]
             events[driver.name] += len(effects)
             answers[driver.name] = comparable(samples[driver.name][-1][-1]) + repr(effects)
