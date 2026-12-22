@@ -119,8 +119,8 @@ pub(crate) enum DisplayRoute {
     /// xdg-desktop-portal Screenshot. A refusal is terminal; an unreachable
     /// portal passes on.
     Portal,
-    /// The X11 root window: ImageMagick `import`, then the composed
-    /// top-level windows.
+    /// The X11 root window: read directly, then ImageMagick `import`, then
+    /// the composed top-level windows.
     X11Root,
 }
 

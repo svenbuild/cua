@@ -8,8 +8,9 @@
 //! 2. Persistent plain `XGetImage` via x11rb — still in-process
 //! 3. `import -window <xid> png:-` (ImageMagick compatibility fallback)
 //!
-//! Main-display capture keeps its own dispatch (Wayland cascade → ImageMagick →
-//! root `XGetImage`). Wayland-native per-window paths are not routed into XShm.
+//! Main-display capture keeps its own dispatch (Wayland cascade → root
+//! `XGetImage` → ImageMagick → composed windows). Wayland-native per-window
+//! paths are not routed into XShm.
 //!
 //! x11rb MIT-SHM API (pinned 0.13.2):
 //! - https://docs.rs/x11rb/0.13.2/x11rb/protocol/shm/trait.ConnectionExt.html
@@ -393,6 +394,22 @@ fn packed_zpixmap_to_rgba(
         .checked_mul(h as usize)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| anyhow!("window geometry {w}x{h} overflows RGBA length"))?;
+    // What nearly every X server sends: B, G, R and the unused or alpha byte.
+    if decoder.direct_colors.is_none()
+        && decoder.layout.byte_order == ImageOrder::LSB_FIRST
+        && decoder.layout.bytes_per_pixel == 4
+        && decoder.layout.len == rgba_len
+        && (decoder.red_mask, decoder.green_mask, decoder.blue_mask) == (0xff0000, 0xff00, 0xff)
+    {
+        let mut rgba = data.to_vec();
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+            if !alpha {
+                pixel[3] = 255;
+            }
+        }
+        return Ok(rgba);
+    }
     let alpha_mask = if alpha {
         let bits = decoder.layout.bytes_per_pixel * 8;
         let pixel_mask = if bits >= 32 {
@@ -1244,8 +1261,49 @@ pub fn screenshot_display_bytes_with_coverage() -> Result<(Vec<u8>, DisplayCover
     Ok((png, X11_ROOT_COVERAGE.with(|c| c.get())))
 }
 
+/// The pixels `import -window root` reads, as the RGB PNG it writes, without
+/// starting ImageMagick and waiting for its encoder. An error on any screen
+/// that is not plain 24-bit TrueColor with a readable root window.
+fn root_window_png() -> Result<Vec<u8>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)?;
+    let screen = &conn.setup().roots[screen_num];
+    let pixels = PixelCatalog::from_setup(conn.setup());
+    let true_color = pixels.visuals.iter().any(|visual| {
+        visual.visual_id == screen.root_visual && visual.class == VisualClass::TRUE_COLOR
+    });
+    if screen.root_depth != 24 || !true_color {
+        bail!("the root window is not 24-bit TrueColor");
+    }
+    let geometry = conn.get_geometry(screen.root)?.reply()?;
+    let (w, h) = (u32::from(geometry.width), u32::from(geometry.height));
+    let full = Rect { x: 0, y: 0, w, h };
+    let rgba = read_drawable_rgba(&conn, &pixels, screen.root, full, false)?;
+    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+    for pixel in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+    // The fast default level made such PNGs up to 80 % larger than
+    // ImageMagick's. This one stays within a few percent of them.
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut png = Vec::new();
+    image::ImageEncoder::write_image(
+        PngEncoder::new_with_quality(&mut png, CompressionType::Level(5), FilterType::Adaptive),
+        &rgb,
+        w,
+        h,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    Ok(png)
+}
+
 /// The X11 root window: the last display capture route on every desktop.
 pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
+    match root_window_png() {
+        Ok(png) => return Ok(png),
+        Err(error) => tracing::debug!("root window not read directly: {error:#}"),
+    }
     // Try `import -window root png:-` (ImageMagick).
     let out = Command::new("import")
         .args(["-window", "root", "png:-"])
@@ -1580,7 +1638,8 @@ pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
 /// If `max_dim == 0` or the image already fits, returns a copy of the
 /// original bytes unchanged.
 pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
-    cua_driver_core::image_utils::resize_png_if_needed(png_bytes, max_dim)
+    let image = CapturedImage::Png(png_bytes.to_vec());
+    crate::resample::encode_png_capped(image, max_dim, |_, _| None).map(|(png, _, _)| png)
 }
 
 /// Draw a red crosshair at pixel (cx, cy) on a PNG image and return
@@ -1766,6 +1825,33 @@ mod tests {
         let png = packed_zpixmap_to_png(&[0x08, 0x43, 0xde, 0xad], 1, 1, decoder)
             .expect("decode independently indexed channels and skip padding");
         assert_eq!(decode_png_rgba(&png), vec![101, 198, 6, 255]);
+    }
+
+    #[test]
+    fn the_common_layout_decodes_like_any_other() {
+        let decoder = |byte_order| PixelDecoder {
+            layout: PackedLayout {
+                byte_order,
+                bytes_per_pixel: 4,
+                stride: 256 * 4,
+                len: 256 * 2 * 4,
+            },
+            red_mask: 0xff0000,
+            green_mask: 0xff00,
+            blue_mask: 0xff,
+            direct_colors: None,
+        };
+        let pixels: Vec<u32> = (0..512u32).map(|i| i.wrapping_mul(0x0123_4567)).collect();
+        let little: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let big: Vec<u8> = pixels.iter().flat_map(|p| p.to_be_bytes()).collect();
+        for alpha in [false, true] {
+            assert_eq!(
+                packed_zpixmap_to_rgba(&little, 256, 2, &decoder(ImageOrder::LSB_FIRST), alpha)
+                    .unwrap(),
+                packed_zpixmap_to_rgba(&big, 256, 2, &decoder(ImageOrder::MSB_FIRST), alpha)
+                    .unwrap(),
+            );
+        }
     }
 
     #[test]

@@ -173,8 +173,9 @@ fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeAction
                 identity_matches,
                 "native window identity changed after capture"
             );
-            let png = crate::routes::routes().capture_window(*window_id, Some(*pid))?;
-            crate::capture::png_dimensions_pub(&png)?
+            crate::routes::routes()
+                .capture_window_image(*window_id, Some(*pid))?
+                .dimensions()?
         }
         CaptureTarget::PrimaryDesktop => {
             let png = crate::capture::screenshot_display_bytes()?;

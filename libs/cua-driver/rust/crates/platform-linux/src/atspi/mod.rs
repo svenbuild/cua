@@ -15,6 +15,7 @@
 use self::snapshot as cache;
 use anyhow::Result;
 
+mod blind;
 pub mod native;
 pub mod snapshot;
 pub use native::ensure_listener_active;
@@ -269,11 +270,14 @@ pub fn walk_tree_bounded_within(
     // while the tree is suspiciously root-only, so the first get_window_state
     // after launch returns the real tree instead of an empty one. See #1927.
     // Every retry runs against what is LEFT of the caller's budget.
+    // An application that is not registered at all is not waited for again on
+    // every read (see `blind`).
     const MAX_ATTEMPTS: usize = 4;
     const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(150);
     let started = std::time::Instant::now();
     let mut native_failure = None;
     let mut last_partial: Option<native::WalkedTree> = None;
+    let known_unregistered = blind::is_known(pid, xid);
     for attempt in 0..MAX_ATTEMPTS {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
@@ -288,6 +292,7 @@ pub fn walk_tree_bounded_within(
             remaining,
         ) {
             Ok(Some(walked)) => {
+                blind::forget(pid, xid);
                 // Only retry a possible cold bridge. Keep partial results
                 // and honor the original budget even for a root-only walk.
                 let is_last = attempt == MAX_ATTEMPTS - 1
@@ -305,6 +310,10 @@ pub fn walk_tree_bounded_within(
                 if !walked.markdown.is_empty() {
                     last_partial = Some(walked);
                 }
+            }
+            Ok(None) if known_unregistered => break,
+            Ok(None) if attempt == MAX_ATTEMPTS - 1 && native_failure.is_none() => {
+                blind::remember(pid, xid);
             }
             Ok(None) => {}
             Err(error) => native_failure = Some(error.to_string()),

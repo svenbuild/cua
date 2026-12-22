@@ -7,8 +7,9 @@
 //! protocol object IDs. IPC and capture must belong to the same compositor.
 
 use anyhow::{bail, Context, Result};
+use cua_driver_core::image_utils::RgbaFrame;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -278,8 +279,49 @@ pub(super) fn verify_capture_peer(connection: &wayland_client::Connection) -> Re
 }
 
 fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
+    serde_json::from_slice(&query_bytes(command)?).context("invalid Hyprland IPC JSON")
+}
+
+/// Several observations of one moment, in one request: Hyprland answers
+/// `[[BATCH]]a;b` with both replies, one after the other.
+fn query_batch(commands: &[&str]) -> Result<Replies> {
+    let bytes = query_bytes(&format!("{BATCH}{}", commands.join(";")))?;
+    Ok(Replies { bytes, read: 0 })
+}
+
+/// The replies to a batch, read in the order of its commands.
+struct Replies {
+    bytes: Vec<u8>,
+    read: usize,
+}
+
+impl Replies {
+    /// The next reply, parsed as [`query`] would parse it alone.
+    fn next<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
+        let mut replies =
+            serde_json::Deserializer::from_slice(&self.bytes[self.read..]).into_iter();
+        let reply = replies
+            .next()
+            .context("Hyprland left a batched IPC request unanswered")?
+            .context("invalid Hyprland IPC JSON")?;
+        self.read += replies.byte_offset();
+        Ok(reply)
+    }
+
+    /// Fails when Hyprland answered more than was read.
+    fn end(self) -> Result<()> {
+        if !self.bytes[self.read..].trim_ascii().is_empty() {
+            bail!("Hyprland answered a batched IPC request with more than its replies");
+        }
+        Ok(())
+    }
+}
+
+const BATCH: &str = "[[BATCH]]";
+
+fn query_bytes(command: &str) -> Result<Vec<u8>> {
     let mut expected_peer = None;
-    query_with(
+    query_bytes_with(
         command,
         QUERY_TIMEOUT,
         QUERY_TOTAL_TIMEOUT,
@@ -326,20 +368,24 @@ fn is_query_timeout(error: &anyhow::Error) -> bool {
 
 /// Retry only a timed-out observation, never an action or an identity failure.
 /// Each attempt discards all previous bytes and opens newly attested sockets.
-fn query_with<T: serde::de::DeserializeOwned>(
+fn query_bytes_with(
     command: &str,
     per_attempt: Duration,
     total: Duration,
     backoff: Duration,
     mut connect: impl FnMut(Instant) -> Result<UnixStream>,
-) -> Result<T> {
+) -> Result<Vec<u8>> {
     let deadline = crate::interaction::operation_deadline(total);
     // Keep this a closed list: a generic "j/" prefix also admits JSON-formatted
     // dispatch commands. JSON output does not imply a read-only operation.
-    let read_only = matches!(
-        command,
-        "j/monitors" | "j/clients" | "j/activewindow" | "j/cursorpos" | "j/locked"
-    );
+    // A batch is read-only when every part of it is.
+    let parts = command.strip_prefix(BATCH).unwrap_or(command);
+    let read_only = parts.split(';').all(|part| {
+        matches!(
+            part,
+            "j/monitors" | "j/clients" | "j/activewindow" | "j/cursorpos" | "j/locked"
+        )
+    });
     for attempt in 1..=QUERY_MAX_ATTEMPTS {
         query_time_remaining(deadline)?;
         let attempt_deadline = deadline.min(Instant::now() + per_attempt);
@@ -349,9 +395,7 @@ fn query_with<T: serde::de::DeserializeOwned>(
         let reply = query_time_remaining(attempt_deadline)
             .and_then(|remaining| read_reply(&mut ipc, command.as_bytes(), remaining));
         match reply {
-            Ok(bytes) => {
-                return serde_json::from_slice(&bytes).context("invalid Hyprland IPC JSON")
-            }
+            Ok(bytes) => return Ok(bytes),
             Err(error) => {
                 if !read_only
                     || !is_query_timeout(&error)
@@ -655,9 +699,9 @@ fn pointer_space_from_monitors(
 /// single output this returns `None` and the caller keeps its capture
 /// cascade, whose buffer is that output. With several outputs the generic
 /// capture would copy only the first one, so each powered output is copied
-/// with `grim -o`, scaled to its logical size, and placed at its layout
-/// offset. Areas no powered output covers stay black. The image is exactly
-/// the desktop frame.
+/// on its own (see [`capture_output`]), scaled to its logical size, and placed
+/// at its layout offset. Areas no powered output covers stay black. The image
+/// is exactly the desktop frame.
 ///
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
@@ -697,19 +741,76 @@ fn desktop_capture_plan_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<D
 
 /// Compose `frame` from per-output captures (see [`composite_desktop_capture`]).
 pub fn compose_desktop_capture(frame: &DesktopFrame) -> Result<Vec<u8>> {
+    // The compositor copies an output as its panel is mounted, in panel
+    // pixels. That is what the desktop shows only without rotation and scale.
+    let plain: HashSet<String> = if captures_need_permission() {
+        HashSet::new()
+    } else {
+        query::<Vec<DisplayMonitor>>("j/monitors")?
+            .into_iter()
+            .filter(|monitor| monitor.transform == 0 && monitor.scale == 1.0)
+            .map(|monitor| monitor.name)
+            .collect()
+    };
+    let captures: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = frame
+            .outputs
+            .iter()
+            .map(|output| {
+                let plain = plain.contains(&output.name);
+                let capture = move || capture_output(&output.name, plain);
+                // Without a free thread the capture runs here.
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, capture)
+                    .map_err(|_| capture())
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|capture| match capture {
+                Ok(thread) => thread.join().unwrap_or_else(|_| bail!("capture panicked")),
+                Err(captured) => captured,
+            })
+            .collect()
+    });
+    let names = frame.outputs.iter().map(|output| output.name.as_str());
+    let mut captures: HashMap<_, _> = names.zip(captures).collect();
     let canvas = compose_frame(frame, |output| {
-        let png = capture_output_png(&output.name)?;
-        Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8())
+        captures
+            .remove(output.name.as_str())
+            .context("output not captured")?
     })?;
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, image::ImageFormat::Png)?;
     Ok(encoded.into_inner())
 }
 
-fn capture_output_png(name: &str) -> Result<Vec<u8>> {
-    // The PNG is decoded right away, so skip compression.
+/// Whether Hyprland asks for each program that captures the screen. It
+/// answers a denied one with a black picture and no error, so only grim,
+/// which the user may have allowed, is used then. An unreadable option counts
+/// as set.
+fn captures_need_permission() -> bool {
+    let option = query::<serde_json::Value>("j/getoption ecosystem:enforce_permissions");
+    !matches!(option, Ok(option) if permission_option_is_off(&option))
+}
+
+/// `"bool": false` since Hyprland 0.55, `"int": 0` before.
+fn permission_option_is_off(option: &serde_json::Value) -> bool {
+    option["bool"] == false || option["int"] == 0
+}
+
+/// One output as the desktop shows it: the compositor's copy when the output
+/// is `plain`, else (rotated, scaled, or a buffer format this crate does not
+/// decode) grim's.
+fn capture_output(name: &str, plain: bool) -> Result<image::RgbaImage> {
+    if plain {
+        match super::upright_output_pixels(name) {
+            Ok(image) => return Ok(image),
+            Err(error) => tracing::debug!("screencopy of output {name} failed: {error:#}"),
+        }
+    }
     let out = std::process::Command::new("grim")
-        .args(["-t", "png", "-l", "0", "-o", name, "-"])
+        .args(["-t", "ppm", "-o", name, "-"])
         .output()
         .context("grim is required for multi-monitor Hyprland desktop capture")?;
     if !out.status.success() || out.stdout.is_empty() {
@@ -718,7 +819,31 @@ fn capture_output_png(name: &str) -> Result<Vec<u8>> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    Ok(out.stdout)
+    rgba_from_ppm(&out.stdout)
+        .with_context(|| format!("grim returned no usable image of output {name}"))
+}
+
+/// The pixels of a binary PPM as grim writes it: `P6`, the size and the
+/// maximum 255 on a line each, then RGB rows.
+fn rgba_from_ppm(ppm: &[u8]) -> Option<image::RgbaImage> {
+    let mut parts = ppm.splitn(4, |byte| *byte == b'\n');
+    let magic = parts.next()?;
+    let size = std::str::from_utf8(parts.next()?).ok()?;
+    let maximum = parts.next()?;
+    let rgb = parts.next()?;
+    let (width, height) = size.split_once(' ')?;
+    let (width, height): (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
+    if magic != b"P6" || maximum != b"255" || !valid_dimensions(width, height) {
+        return None;
+    }
+    if rgb.len() != width as usize * height as usize * 3 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for pixel in rgb.chunks_exact(3) {
+        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], u8::MAX]);
+    }
+    image::RgbaImage::from_raw(width, height, rgba)
 }
 
 /// Place each output's capture at its logical rectangle inside the frame. A
@@ -745,17 +870,42 @@ pub(super) fn compose_frame(
                     output.height
                 );
             }
-            image = image::imageops::resize(
-                &image,
-                output.width,
-                output.height,
-                image::imageops::FilterType::Lanczos3,
-            );
+            let from = image.dimensions();
+            let to = (output.width, output.height);
+            let filter = crate::resample::Filter::Lanczos3;
+            let pixels = crate::resample::resize_rgba(image.into_raw(), from, to, filter)?;
+            image = image::RgbaImage::from_raw(to.0, to.1, pixels)
+                .context("resized output has the wrong size")?;
         }
         let (left, top) = frame.from_layout(output.x, output.y);
-        image::imageops::replace(&mut canvas, &image, i64::from(left), i64::from(top));
+        place(&mut canvas, &image, left, top);
     }
     Ok(canvas)
+}
+
+/// `image::imageops::replace`, a row at a time.
+fn place(canvas: &mut image::RgbaImage, image: &image::RgbaImage, left: i32, top: i32) {
+    let (canvas_width, canvas_height) = canvas.dimensions();
+    let from_x = left.min(0).unsigned_abs();
+    let to_x = left.max(0) as u32;
+    let width = image
+        .width()
+        .saturating_sub(from_x)
+        .min(canvas_width.saturating_sub(to_x)) as usize
+        * 4;
+    if width == 0 {
+        return;
+    }
+    let (image_stride, canvas_stride) = (image.width() as usize * 4, canvas_width as usize * 4);
+    let (from_x, to_x) = (from_x as usize * 4, to_x as usize * 4);
+    let canvas: &mut [u8] = canvas;
+    for (y, row) in image.as_raw().chunks_exact(image_stride).enumerate() {
+        let y = i64::from(top) + y as i64;
+        if (0..i64::from(canvas_height)).contains(&y) {
+            let start = y as usize * canvas_stride + to_x;
+            canvas[start..start + width].copy_from_slice(&row[from_x..from_x + width]);
+        }
+    }
 }
 
 /// wl_output transform of the single active output. Full-display screencopy
@@ -770,8 +920,10 @@ pub fn single_output_transform() -> Result<u32> {
 }
 
 pub fn list_windows() -> Result<Vec<Window>> {
-    let active = active_workspaces(query("j/monitors")?);
-    windows_from_clients(query("j/clients")?, &active)
+    let mut replies = query_batch(&["j/monitors", "j/clients"])?;
+    let (monitors, clients) = (replies.next()?, replies.next()?);
+    replies.end()?;
+    windows_from_clients(clients, &active_workspaces(monitors))
 }
 
 /// Workspaces whose windows are visible. Windows on an output in DPMS standby
@@ -838,14 +990,19 @@ pub fn focus_window(address: u64) -> Result<()> {
     bail!("Hyprland refused to focus {target}")
 }
 
-/// The window Hyprland sends keyboard input to, or `None` while none has it
-/// or the session is locked. Fails when the lock state cannot be read, so a
-/// lock screen is never mistaken for the old focused window.
+/// The window Hyprland sends keyboard input to, or `None` while none has it,
+/// an output is in standby or the session is locked. Fails when any of it
+/// cannot be read, so a lock screen is never mistaken for the old focused
+/// window.
 pub fn keyboard_focus() -> Result<Option<u64>> {
-    if session_locked()? {
+    let mut replies = query_batch(&["j/monitors", "j/locked", "j/activewindow"])?;
+    let monitors: Vec<Monitor> = replies.next()?;
+    let locked: Locked = replies.next()?;
+    let active: serde_json::Value = replies.next()?;
+    replies.end()?;
+    if is_asleep(&monitors) || locked.locked {
         return Ok(None);
     }
-    let active: serde_json::Value = query("j/activewindow")?;
     Ok(active
         .get("address")
         .and_then(|value| value.as_str())
@@ -878,8 +1035,10 @@ pub(super) fn attested_wayland_socket() -> Result<std::os::unix::net::UnixStream
 /// The window that lies above the window at `address` at the global logical
 /// `point`, described for a refusal; `None` when the window list shows none.
 pub fn occluding_window(address: u64, point: (f64, f64)) -> Result<Option<String>> {
-    let clients: Vec<serde_json::Value> = query("j/clients")?;
-    let monitors: Vec<serde_json::Value> = query("j/monitors")?;
+    let mut replies = query_batch(&["j/clients", "j/monitors"])?;
+    let clients: Vec<serde_json::Value> = replies.next()?;
+    let monitors: Vec<serde_json::Value> = replies.next()?;
+    replies.end()?;
     Ok(occluder(&clients, &monitors, address, point))
 }
 
@@ -1081,8 +1240,11 @@ pub fn capture_region(x: i64, y: i64, width: u32, height: u32) -> Result<image::
 /// Whether any output is in DPMS standby. The plugin refuses all isolated
 /// and foreground input then (`session_unavailable`), by design.
 pub fn any_output_asleep() -> Result<bool> {
-    let monitors: Vec<Monitor> = query("j/monitors")?;
-    Ok(monitors.iter().any(|monitor| !monitor.dpms_status))
+    Ok(is_asleep(&query::<Vec<Monitor>>("j/monitors")?))
+}
+
+fn is_asleep(monitors: &[Monitor]) -> bool {
+    monitors.iter().any(|monitor| !monitor.dpms_status)
 }
 
 #[derive(Deserialize)]
@@ -1202,11 +1364,46 @@ pub fn window_for_pid(pid: u32) -> Option<Window> {
 }
 
 pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
-    let target = window_for_address(address).context("Hyprland target no longer exists")?;
+    let mut replies = query_batch(&["j/monitors", "j/clients", "j/activewindow"])?;
+    let (monitors, clients) = (replies.next()?, replies.next()?);
+    let active: serde_json::Value = replies.next()?;
+    replies.end()?;
+    let windows = windows_from_clients(clients, &active_workspaces(monitors))?;
+    is_active(&windows, &active, address, pid)
+}
+
+/// [`target_is_active`] on an unlocked session with every output awake. An
+/// error on any other, or when any of it cannot be read.
+pub fn target_takes_input(address: u64, pid: u32) -> Result<bool> {
+    let mut replies = query_batch(&["j/locked", "j/monitors", "j/clients", "j/activewindow"])?;
+    let locked: Locked = replies.next()?;
+    let monitors: Vec<Monitor> = replies.next()?;
+    let clients = replies.next()?;
+    let active: serde_json::Value = replies.next()?;
+    replies.end()?;
+    if locked.locked {
+        bail!("the session is locked");
+    }
+    if is_asleep(&monitors) {
+        bail!("an output is in DPMS standby");
+    }
+    let windows = windows_from_clients(clients, &active_workspaces(monitors))?;
+    is_active(&windows, &active, address, Some(pid))
+}
+
+fn is_active(
+    windows: &[Window],
+    active: &serde_json::Value,
+    address: u64,
+    pid: Option<u32>,
+) -> Result<bool> {
+    let target = windows
+        .iter()
+        .find(|window| window.address == address)
+        .context("Hyprland target no longer exists")?;
     if pid.is_some_and(|pid| pid != target.pid) {
         bail!("Hyprland target belongs to a different process");
     }
-    let active: serde_json::Value = query("j/activewindow")?;
     let observed = active
         .get("address")
         .and_then(|v| v.as_str())
@@ -1238,28 +1435,29 @@ fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<
     Ok(target.clone())
 }
 
-pub fn capture(address: u64, pid: Option<u32>) -> Result<Vec<u8>> {
+pub fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     let before = capture_target(&list_windows()?, address, pid)?;
-    let bytes = super::hyprland_capture::capture_toplevel_png(address)?;
+    let frame = super::hyprland_capture::capture_toplevel_rgba(address)?;
     let after = capture_target(&list_windows()?, address, pid)?;
     if before != after {
         bail!("Hyprland target changed during capture; refresh the snapshot");
     }
+    if before.width == 0 || before.height == 0 {
+        bail!("Hyprland reports no size for the window");
+    }
     // Keep the established window-local logical coordinate contract. Physical
     // toplevel buffers can use a fractional render scale; do not make callers
     // infer it from a monitor mode or apply an output-origin offset.
-    let image = image::load_from_memory(&bytes)?;
-    if image.width() == before.width && image.height() == before.height {
-        return Ok(bytes);
-    }
-    let image = image.resize_exact(
-        before.width,
-        before.height,
-        image::imageops::FilterType::Triangle,
-    );
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
+    Ok(RgbaFrame {
+        width: before.width,
+        height: before.height,
+        rgba: crate::resample::resize_rgba(
+            frame.rgba,
+            (frame.width, frame.height),
+            (before.width, before.height),
+            crate::resample::Filter::Triangle,
+        )?,
+    })
 }
 
 #[cfg(test)]
@@ -1472,7 +1670,7 @@ mod tests {
     fn timed_out_observation_uses_fresh_connection_and_discards_partial_bytes() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let value: serde_json::Value = query_with(
+        let value: serde_json::Value = parsed_query_with(
             "j/clients",
             Duration::from_millis(30),
             Duration::from_secs(1),
@@ -1497,7 +1695,7 @@ mod tests {
     #[test]
     fn healthy_slow_observation_is_not_retried() {
         let mut attempts = 0;
-        let value: serde_json::Value = query_with(
+        let value: serde_json::Value = parsed_query_with(
             "j/monitors",
             Duration::from_secs(1),
             Duration::from_secs(2),
@@ -1516,7 +1714,7 @@ mod tests {
     fn observation_connection_and_attestation_errors_are_not_retried() {
         for timeout in [false, true] {
             let mut attempts = 0;
-            let error = query_with::<serde_json::Value>(
+            let error = parsed_query_with(
                 "j/clients",
                 QUERY_TIMEOUT,
                 QUERY_TOTAL_TIMEOUT,
@@ -1539,7 +1737,7 @@ mod tests {
     fn observation_retry_must_pass_fresh_attestation() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let error = query_with::<serde_json::Value>(
+        let error = parsed_query_with(
             "j/activewindow",
             Duration::from_millis(30),
             Duration::from_secs(1),
@@ -1567,7 +1765,7 @@ mod tests {
             vec![b' '; MAX_REPLY_BYTES + 1],
         ] {
             let mut attempts = 0;
-            assert!(query_with::<serde_json::Value>(
+            assert!(parsed_query_with(
                 "j/clients",
                 QUERY_TIMEOUT,
                 QUERY_TOTAL_TIMEOUT,
@@ -1587,7 +1785,7 @@ mod tests {
         let mut attempts = 0;
         let mut stalled = Vec::new();
         let start = Instant::now();
-        let error = query_with::<serde_json::Value>(
+        let error = parsed_query_with(
             "j/clients",
             Duration::from_millis(80),
             Duration::from_millis(110),
@@ -1613,7 +1811,7 @@ mod tests {
     fn observation_attempt_cap_applies_with_a_generous_total_budget() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let error = query_with::<serde_json::Value>(
+        let error = parsed_query_with(
             "j/clients",
             Duration::from_millis(30),
             Duration::from_secs(10),
@@ -1635,7 +1833,7 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         let mut client = Some(client);
         let mut attempts = 0;
-        let error = query_with::<serde_json::Value>(
+        let error = parsed_query_with(
             "j/clients",
             Duration::from_millis(10),
             Duration::from_millis(10),
@@ -1658,7 +1856,7 @@ mod tests {
         for command in ["dispatch nop", "j/dispatch nop", "j/unknown"] {
             let mut attempts = 0;
             let mut stalled = Vec::new();
-            assert!(query_with::<serde_json::Value>(
+            assert!(parsed_query_with(
                 command,
                 Duration::from_millis(30),
                 Duration::from_secs(1),
@@ -2202,6 +2400,93 @@ mod tests {
             let mut monitor = display_monitor();
             monitor.transform = transform;
             assert!(screen_size_from_monitors(vec![monitor]).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_readable_off_switch_allows_direct_captures() {
+        use serde_json::json;
+        for off in [json!({"bool": false}), json!({"int": 0, "set": true})] {
+            assert!(permission_option_is_off(&off), "{off}");
+        }
+        for on in [
+            json!({"bool": true}),
+            json!({"int": 1}),
+            json!({}),
+            json!(null),
+        ] {
+            assert!(!permission_option_is_off(&on), "{on}");
+        }
+    }
+
+    fn parsed_query_with(
+        command: &str,
+        per_attempt: Duration,
+        total: Duration,
+        backoff: Duration,
+        connect: impl FnMut(Instant) -> Result<UnixStream>,
+    ) -> Result<serde_json::Value> {
+        let reply = query_bytes_with(command, per_attempt, total, backoff, connect)?;
+        serde_json::from_slice(&reply).context("invalid Hyprland IPC JSON")
+    }
+
+    #[test]
+    fn a_batch_answers_every_part_or_fails() {
+        // As Hyprland sends it: the replies are pretty printed and joined.
+        let replies = |bytes: &[u8]| Replies {
+            bytes: bytes.to_vec(),
+            read: 0,
+        };
+        let reply = b"[{\n  \"title\": \"a;b\"\n}]\n\n\n{\"locked\": false, \"by\": \"\xff\"}\n";
+        let mut both = replies(reply);
+        let clients: serde_json::Value = both.next().unwrap();
+        assert_eq!(clients[0]["title"], "a;b");
+        // Broken text in a field nobody reads does not matter, as in `query`.
+        assert!(!both.next::<Locked>().unwrap().locked);
+        both.end().unwrap();
+        // A missing, an unread and an unknown reply are errors.
+        let mut both = replies(reply);
+        both.next::<serde_json::Value>().unwrap();
+        both.next::<Locked>().unwrap();
+        assert!(both.next::<serde_json::Value>().is_err());
+        let mut both = replies(reply);
+        both.next::<serde_json::Value>().unwrap();
+        assert!(both.end().is_err());
+        assert!(replies(b"unknown request")
+            .next::<serde_json::Value>()
+            .is_err());
+        assert!(replies(b"").next::<serde_json::Value>().is_err());
+    }
+
+    #[test]
+    fn placed_images_equal_the_image_crate_s_replace() {
+        let image = image::RgbaImage::from_fn(5, 3, |x, y| image::Rgba([x as u8, y as u8, 7, 9]));
+        for left in -7..9 {
+            for top in -5..7 {
+                let mut expected = image::RgbaImage::new(6, 4);
+                let mut canvas = expected.clone();
+                image::imageops::replace(&mut expected, &image, left.into(), top.into());
+                place(&mut canvas, &image, left, top);
+                assert_eq!(canvas, expected, "{left},{top}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_grim_ppm_decodes_to_opaque_pixels() {
+        // Pixel bytes may look like header line ends.
+        let mut ppm = b"P6\n2 1\n255\n".to_vec();
+        ppm.extend_from_slice(&[10, 0, 255, 32, 10, 10]);
+        let image = rgba_from_ppm(&ppm).unwrap();
+        assert_eq!(image.dimensions(), (2, 1));
+        assert_eq!(image.into_raw(), [10, 0, 255, 255, 32, 10, 10, 255]);
+        for broken in [
+            &ppm[..ppm.len() - 1],
+            b"P6\n0 0\n255\n",
+            b"P5\n1 1\n255\n1",
+            b"",
+        ] {
+            assert!(rgba_from_ppm(broken).is_none());
         }
     }
 

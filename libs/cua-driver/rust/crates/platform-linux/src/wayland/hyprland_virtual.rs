@@ -71,9 +71,6 @@ impl Compositor for Hyprland {
         super::hyprland::attested_wayland_socket()
     }
     fn keyboard_focus() -> Result<Option<u64>> {
-        if super::hyprland::any_output_asleep()? {
-            return Ok(None);
-        }
         super::hyprland::keyboard_focus()
     }
     fn keyboard_layout() -> Result<u32> {
@@ -398,8 +395,9 @@ fn pixels_match(
     let [lx, ly, lw, lh] = layer;
     let x = patch_span(point.0, (frame.x, frame.x + frame.width), (lx, lx + lw));
     let y = patch_span(point.1, (frame.y, frame.y + frame.height), (ly, ly + lh));
-    let window =
-        image::load_from_memory(&super::hyprland::capture(address, Some(pid))?)?.to_rgba8();
+    let window = super::hyprland::capture(address, Some(pid))?;
+    let window = image::RgbaImage::from_raw(window.width, window.height, window.rgba)
+        .context("the window capture has the wrong size")?;
     let screen = super::hyprland::capture_region(x.0 as i64, y.0 as i64, x.1, y.1)?;
     let corner = ((x.0 - frame.x) as u32, (y.0 - frame.y) as u32);
     let at = ((point.0 - x.0) as u32, (point.1 - y.0) as u32);
@@ -497,25 +495,13 @@ fn preflight(pid: u32, address: u64) -> Result<()> {
 /// Fails when the session is locked or asleep, the window is gone or not
 /// `pid`'s, or any of it cannot be read.
 fn focused(pid: u32, address: u64) -> Result<bool> {
-    available()?;
-    super::hyprland::target_is_active(address, Some(pid))
+    super::hyprland::target_takes_input(address, pid)
 }
 
 /// [`focused`], failing when the target lost focus.
 fn ready(pid: u32, address: u64) -> Result<()> {
     if !focused(pid, address)? {
         bail!("the target window lost keyboard focus");
-    }
-    Ok(())
-}
-
-/// The session is unlocked and every output is awake.
-fn available() -> Result<()> {
-    if super::hyprland::session_locked()? {
-        bail!("the session is locked");
-    }
-    if super::hyprland::any_output_asleep()? {
-        bail!("an output is in DPMS standby");
     }
     Ok(())
 }
