@@ -33,6 +33,17 @@ impl Drop for PrivateBus {
     }
 }
 
+/// What the application publishes.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Published {
+    #[default]
+    Everything,
+    /// It is not registered with the accessibility bus.
+    Nothing,
+    /// Its window has no content yet.
+    BareWindow,
+}
+
 /// How the application misbehaves during one walk.
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -49,6 +60,7 @@ enum Fault {
 #[derive(Default)]
 struct App {
     bus: OnceLock<String>,
+    published: Mutex<Published>,
     log: Mutex<Vec<(&'static str, String)>>,
     fault: Mutex<Option<Fault>>,
     silent_until: Mutex<Option<Instant>>,
@@ -60,6 +72,19 @@ struct App {
 impl App {
     fn reference(&self, id: &str) -> (String, OwnedObjectPath) {
         (self.bus.get().unwrap().clone(), path(id))
+    }
+
+    fn publish(&self, published: Published) {
+        *self.published.lock().unwrap() = published;
+    }
+
+    /// The children `node` has now.
+    fn children(&self, node: &Node) -> Vec<String> {
+        match (*self.published.lock().unwrap(), node.id.as_str()) {
+            (Published::Nothing, "root") | (Published::BareWindow, "frame") => Vec::new(),
+            (Published::BareWindow, "app") => vec!["frame".into()],
+            _ => node.children.clone(),
+        }
     }
 
     async fn answer(&self, member: &'static str, id: &str) {
@@ -166,8 +191,8 @@ impl Accessible {
     }
     async fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
         self.1.answer("GetChildren", &self.0.id).await;
-        let children = self.0.children.iter();
-        children.map(|id| self.1.reference(id)).collect()
+        let children = self.1.children(&self.0);
+        children.iter().map(|id| self.1.reference(id)).collect()
     }
     async fn get_state(&self) -> StateSet {
         self.1.answer("GetState", &self.0.id).await;
@@ -206,7 +231,8 @@ impl Accessible {
         if self.0.uncounted {
             return Err(fdo::Error::Failed("not counted".into()));
         }
-        Ok(self.0.claimed.unwrap_or(self.0.children.len() as i32))
+        let children = self.1.children(&self.0).len() as i32;
+        Ok(self.0.claimed.unwrap_or(children))
     }
 }
 
@@ -573,12 +599,14 @@ const SHALLOW: &str = "\
   - document web = \"Page\"
 ";
 
-/// How often one read of `pid`, which has no accessibility, looks for it.
-fn tries(app: &App, pid: u32) -> usize {
+/// How often one read of window `xid` of `pid`, which has no tree, looks for
+/// one.
+fn tries(app: &App, pid: u32, xid: u64) -> usize {
     app.log.lock().unwrap().clear();
-    let tree = walk_tree_bounded_within(pid, 0, None, None, None, Duration::from_secs(5));
-    assert!(tree.nodes.is_empty() && !tree.trusted);
-    app.asked("GetChildren").len()
+    let tree = walk_tree_bounded_within(pid, xid, None, None, None, Duration::from_secs(5));
+    assert!(tree.nodes.is_empty(), "{}", tree.tree_markdown);
+    let asked = app.asked("GetChildren");
+    asked.iter().filter(|id| *id == "root").count()
 }
 
 /// One test: the driver's AT-SPI connection is set up once per process.
@@ -588,13 +616,14 @@ fn a_walk_returns_the_tree_in_order_and_asks_only_what_it_may() {
         return;
     };
     let long = Duration::from_secs(10);
+    let begin = Instant::now();
 
     // An application that is not on the bus may still be starting, so a read
     // of it tries four times. A young one always does.
     let mut young = Command::new("sleep").arg("60").spawn().unwrap();
     for _ in 0..2 {
-        assert_eq!(tries(&app, young.id()), 4);
-        assert_eq!(tries(&app, 1), 4);
+        assert_eq!(tries(&app, young.id(), 0), 4);
+        assert_eq!(tries(&app, 1, 0), 4);
     }
 
     let (tree, _) = walk(&app, Fault::None, None, None, None, long);
@@ -725,9 +754,64 @@ fn a_walk_returns_the_tree_in_order_and_asks_only_what_it_may() {
     // Kernel ticks are 1/100 s on every platform this runs on. In a container
     // process 1 can be younger than the 15 s an application may take to start.
     if uptime - started / 100.0 > 60.0 {
-        assert_eq!(tries(&app, 1), 4);
-        assert_eq!(tries(&app, 1), 1);
+        assert_eq!(tries(&app, 1, 0), 4);
+        assert_eq!(tries(&app, 1, 0), 1);
     }
     let _ = young.kill();
     let _ = young.wait();
+
+    a_tree_that_comes_later_is_seen(&app, begin);
+}
+
+/// Knowing that a window had no tree only spares the waiting for one. Every
+/// read still looks, so a tree is in the first read that starts after it was
+/// published.
+fn a_tree_that_comes_later_is_seen(app: &App, begin: Instant) {
+    let this = std::process::id();
+    let read = |xid| {
+        let started = Instant::now();
+        let long = Duration::from_secs(10);
+        let tree = walk_tree_bounded_within(this, xid, None, None, None, long);
+        (tree.tree_markdown, started.elapsed())
+    };
+    let past_start = Duration::from_secs(16).saturating_sub(begin.elapsed());
+    std::thread::sleep(past_start);
+
+    // Two windows: one of an application that is not registered, one that is
+    // registered and empty. Both are known after two reads 5 s apart.
+    let (unregistered, bare) = (0, 77);
+    for expected in [4, 4, 1] {
+        app.publish(Published::Nothing);
+        assert_eq!(tries(app, this, unregistered), expected);
+        app.publish(Published::BareWindow);
+        assert_eq!(tries(app, this, bare), expected);
+        if expected == 4 {
+            std::thread::sleep(Duration::from_millis(5100));
+        }
+    }
+    // Another window of the same process gets every try.
+    app.publish(Published::Nothing);
+    assert_eq!(tries(app, this, 78), 4);
+
+    // The longest delay: a tree published during a read that no longer waits
+    // is in the next read. Before, that read waited up to 450 ms for it.
+    std::thread::scope(|scope| {
+        let published = scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            app.publish(Published::Everything);
+        });
+        let (tree, elapsed) = read(unregistered);
+        assert!(!tree.contains("Main"), "{tree}");
+        assert!(elapsed < Duration::from_millis(150), "{elapsed:?}");
+        published.join().unwrap();
+    });
+    for xid in [unregistered, bare] {
+        let (tree, _) = read(xid);
+        assert!(tree.starts_with(BEFORE_SLOW), "{tree}");
+    }
+    // And with it the window is a normal one again.
+    app.publish(Published::Nothing);
+    assert_eq!(tries(app, this, unregistered), 4);
+    app.publish(Published::BareWindow);
+    assert_eq!(tries(app, this, bare), 4);
 }
