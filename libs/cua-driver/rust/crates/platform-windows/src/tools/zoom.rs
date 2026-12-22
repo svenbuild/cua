@@ -115,8 +115,8 @@ impl Tool for ZoomTool {
 
         let state = self.state.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let png = crate::capture::screenshot_window_bytes(hwnd)?;
-            cursor_overlay::capture_utils::crop_png_to_jpeg(&png, nx1, ny1, nx2, ny2, 500)
+            let (frame, ..) = crate::capture::screenshot_window_frame(hwnd)?;
+            cursor_overlay::capture_utils::crop_frame_to_jpeg(frame, nx1, ny1, nx2, ny2, 500)
         })
         .await;
 

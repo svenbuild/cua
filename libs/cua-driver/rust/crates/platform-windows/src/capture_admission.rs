@@ -152,7 +152,7 @@ impl WindowsCaptureBridge {
 
 #[cfg(target_os = "windows")]
 fn live_geometry(target: WindowsCaptureTarget) -> anyhow::Result<CaptureGeometry> {
-    let png = match target {
+    let frame = match target {
         WindowsCaptureTarget::Window { pid, window_id } => {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
@@ -167,12 +167,11 @@ fn live_geometry(target: WindowsCaptureTarget) -> anyhow::Result<CaptureGeometry
                 owner_pid == pid,
                 "native window owner changed after capture"
             );
-            crate::capture::screenshot_window_bytes(window_id)?
+            crate::capture::screenshot_window_frame(window_id)?.0
         }
-        WindowsCaptureTarget::PrimaryDesktop => crate::capture::screenshot_display_bytes()?,
+        WindowsCaptureTarget::PrimaryDesktop => crate::capture::screenshot_display_frame()?,
     };
-    let (width, height) = crate::capture::png_dimensions_pub(&png)?;
-    CaptureGeometry::new(width, height, width, height)
+    CaptureGeometry::new(frame.width, frame.height, frame.width, frame.height)
 }
 
 #[cfg(not(target_os = "windows"))]
