@@ -2788,7 +2788,7 @@ impl BrowserEngine {
         tree: Option<&LocalFrameTree>,
         oopif_target_id: Option<&str>,
     ) -> Result<SemanticDocument, BrowserRefusal> {
-        let root = document.get("root").cloned().unwrap_or(Value::Null);
+        let root = document.get("root").unwrap_or(&Value::Null);
         let styles = SEMANTIC_COMPUTED_STYLES
             .iter()
             .map(|value| Value::String((*value).to_owned()))
@@ -2806,7 +2806,7 @@ impl BrowserEngine {
             conn.call(Some(cdp_session), "Page.getLayoutMetrics", json!({})),
         )
         .map_err(|error| route_err("semantic layout collection failed", error))?;
-        let dom = build_dom_index(&root);
+        let dom = build_dom_index(root);
         let layout = build_layout_index(&layout, &metrics);
         let viewport = parse_viewport(&metrics);
 
