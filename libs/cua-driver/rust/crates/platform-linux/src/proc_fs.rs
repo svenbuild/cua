@@ -62,6 +62,15 @@ pub fn process_instance_id(pid: u32) -> Option<u64> {
     process_start_time_from_stat(&stat)
 }
 
+/// How long ago `pid` started.
+pub(crate) fn process_age(pid: u32) -> Option<std::time::Duration> {
+    let started = process_instance_id(pid)? as f64;
+    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let uptime = fs::read_to_string("/proc/uptime").ok()?;
+    let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    std::time::Duration::try_from_secs_f64((uptime - started / ticks_per_second).max(0.0)).ok()
+}
+
 /// One process instance as `/proc/<pid>/stat` describes it: its scheduler
 /// state and its kernel start time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -735,6 +744,22 @@ pub(crate) mod tests {
         );
         assert!(judged.metadata.is_none());
         assert!(!judged.is_system_program(&["gnome-shell"]));
+    }
+
+    #[test]
+    fn a_process_age_counts_from_its_start() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let age = super::process_age(child.id()).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(age.as_secs() < 10, "{age:?}");
+        // Init started with the system, long before any test.
+        assert!(super::process_age(1).unwrap() > age);
+        assert_eq!(super::process_age(u32::MAX), None);
     }
 
     #[test]

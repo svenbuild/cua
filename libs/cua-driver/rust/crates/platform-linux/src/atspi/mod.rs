@@ -15,6 +15,7 @@
 use self::snapshot as cache;
 use anyhow::Result;
 
+mod blind;
 pub mod native;
 pub mod snapshot;
 pub use native::ensure_listener_active;
@@ -269,12 +270,19 @@ pub fn walk_tree_bounded_within(
     // while the tree is suspiciously root-only, so the first get_window_state
     // after launch returns the real tree instead of an empty one. See #1927.
     // Every retry runs against what is LEFT of the caller's budget.
+    // A window that has no tree is not waited for again on every read (see
+    // `blind`).
     const MAX_ATTEMPTS: usize = 4;
     const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(150);
     let started = std::time::Instant::now();
     let mut native_failure = None;
     let mut last_partial: Option<native::WalkedTree> = None;
-    for attempt in 0..MAX_ATTEMPTS {
+    let attempts = if blind::is_known(pid, xid) {
+        1
+    } else {
+        MAX_ATTEMPTS
+    };
+    for attempt in 0..attempts {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
@@ -290,11 +298,16 @@ pub fn walk_tree_bounded_within(
             Ok(Some(walked)) => {
                 // Only retry a possible cold bridge. Keep partial results
                 // and honor the original budget even for a root-only walk.
-                let is_last = attempt == MAX_ATTEMPTS - 1
+                let is_last = attempt == attempts - 1
                     || timeout.saturating_sub(started.elapsed()) <= RETRY_BACKOFF;
                 if !walked.markdown.is_empty()
                     && (!root_only(&walked) || walked.truncation.is_some() || is_last)
                 {
+                    if !root_only(&walked) {
+                        blind::forget(pid, xid);
+                    } else if attempt == MAX_ATTEMPTS - 1 && walked.truncation.is_none() {
+                        blind::remember(pid, xid);
+                    }
                     return AtspiTreeResult::from_walked(walked, query, max_elements);
                 }
                 if walked.truncation.is_some() {
@@ -306,10 +319,13 @@ pub fn walk_tree_bounded_within(
                     last_partial = Some(walked);
                 }
             }
+            Ok(None) if attempt == MAX_ATTEMPTS - 1 && native_failure.is_none() => {
+                blind::remember(pid, xid);
+            }
             Ok(None) => {}
             Err(error) => native_failure = Some(error.to_string()),
         }
-        if attempt < MAX_ATTEMPTS - 1 {
+        if attempt < attempts - 1 {
             std::thread::sleep(RETRY_BACKOFF);
         }
     }
