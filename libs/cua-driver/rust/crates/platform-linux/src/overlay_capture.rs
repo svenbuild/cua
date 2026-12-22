@@ -42,6 +42,9 @@ const HOLD_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Time given to the compositor, or to the windows answering Expose, before
 /// the root is read. Whatever is still ours afterwards is scrubbed.
 const HIDE_SETTLE: Duration = Duration::from_millis(50);
+/// The same under a compositing manager, which must first draw a frame without
+/// the overlay. Nothing scrubs the picture there.
+const COMPOSITED_HIDE_SETTLE: Duration = Duration::from_millis(120);
 
 /// One rect the overlay painted: the desktop it recorded under the rect and
 /// the pixels it uploaded, both row-major BGRX (`width * height * 4`).
@@ -299,7 +302,11 @@ impl OverlayCaptureExcluder for OverlayExcluder {
         match CAPTURE_HOLD.wait_answer(generation, HOLD_ACK_TIMEOUT) {
             Some(HoldAnswer::Hidden(hidden)) => {
                 if hidden.was_shown {
-                    std::thread::sleep(HIDE_SETTLE);
+                    std::thread::sleep(if hidden.composited {
+                        COMPOSITED_HIDE_SETTLE
+                    } else {
+                        HIDE_SETTLE
+                    });
                 }
                 ExclusionStart::Excluded {
                     method: if hidden.composited {

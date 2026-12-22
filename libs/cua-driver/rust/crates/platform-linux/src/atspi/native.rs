@@ -33,6 +33,13 @@ pub(crate) mod hit_test;
 /// Per-call D-Bus timeout: a single unresponsive accessible (common in large,
 /// lazily-built trees like Chromium's) must not stall the whole walk.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a menu that was just opened may take to show its items and to
+/// accept their actions, and the pause between two looks.
+const MENU_FILLS_WITHIN: Duration = Duration::from_millis(500);
+const MENU_LOOKS_AGAIN: Duration = Duration::from_millis(40);
+/// Time WebKitGTK gets to rebuild its accessibility objects after a focus
+/// change.
+const FOCUS_REBUILDS_WITHIN: Duration = Duration::from_millis(120);
 /// Overall budget for one tree walk / operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(25);
 /// Startup may run before `serve` binds its socket or MCP reads stdin. A
@@ -4038,6 +4045,7 @@ pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
                 // GrabFocus can rebuild WebKitGTK's accessibility object. Walk
                 // the same index space again and retry only that exact element;
                 // never fall through to a different focused/first editable.
+                tokio::time::sleep(FOCUS_REBUILDS_WITHIN).await;
                 let refreshed = walk_before_write(collect_visited(conn, pid))
                     .await?
                     .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
@@ -4624,7 +4632,7 @@ fn exact_menu_path_matches(visited: &[Visited<'_>], path: &[String]) -> Vec<usiz
 /// Resolve and invoke an application menu one live hierarchy level at a time.
 /// Every hop re-walks AT-SPI after the preceding menu has materialized; no
 /// snapshot index is retained across mutations. `Ok(false)`: the final
-/// action was sent and did not answer in time (see [`run_menu_command`]).
+/// action was sent and did not answer in time (see [`menu_command_result`]).
 pub fn invoke_menu_path(pid: u32, path: &[String]) -> Result<bool> {
     invoke_menu_path_in(pid, 0, path, MenuOpening::Allowed)
 }
@@ -4818,25 +4826,54 @@ pub fn invoke_menu_path_in(
                 None => {}
             }
             drop(collected);
-            for depth in 0..path.len() {
+            let mut opened = tokio::time::Instant::now();
+            let mut depth = 0;
+            while depth < path.len() {
                 let collected =
                     collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
                         .await?
                         .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-                let index = resolve_menu_segment(
+                // An application may fill the menu that was just opened, or
+                // take actions on it, only after a while. Nothing ran as long
+                // as the item is missing or declines, so look again.
+                let filling = depth > 0 && opened.elapsed() < MENU_FILLS_WITHIN;
+                let Some(index) = resolve_menu_segment(
                     &collected.visited,
                     collected.scoped_frame,
                     &path[..=depth],
                 )?
-                .ok_or_else(|| anyhow!("menu path segment {depth} was not found"))?;
+                else {
+                    if filling {
+                        tokio::time::sleep(MENU_LOOKS_AGAIN).await;
+                        continue;
+                    }
+                    anyhow::bail!("menu path segment {depth} was not found");
+                };
                 let target = &collected.visited[index];
+                let ready = target.enabled != Some(false)
+                    && activation_index(&target.role, &target.actions).is_some();
+                if filling && !ready {
+                    tokio::time::sleep(MENU_LOOKS_AGAIN).await;
+                    continue;
+                }
                 if depth + 1 == path.len() {
                     let (action, chosen) = menu_node_action(target, depth).await?;
-                    return run_menu_command(&action, chosen, depth).await;
+                    let answer = do_action(&action, chosen).await?;
+                    if answer == Some(false) && filling {
+                        tokio::time::sleep(MENU_LOOKS_AGAIN).await;
+                        continue;
+                    }
+                    return menu_command_result(answer, depth);
                 }
                 if !fire_menu_node(target, depth).await? {
+                    if filling {
+                        tokio::time::sleep(MENU_LOOKS_AGAIN).await;
+                        continue;
+                    }
                     anyhow::bail!("menu path segment {depth} rejected its native action");
                 }
+                opened = tokio::time::Instant::now();
+                depth += 1;
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
             Ok(true)
@@ -4850,12 +4887,8 @@ pub fn invoke_menu_path_in(
 /// in time: an item whose command opens a dialog answers only once the dialog
 /// closes, so the command was sent and must not be refused (and invoked
 /// again). An error reply is [`InputMayHaveLanded`].
-async fn run_menu_command(
-    action: &atspi::proxy::action::ActionProxy<'_>,
-    index: i32,
-    depth: usize,
-) -> Result<bool> {
-    match do_action(action, index).await? {
+fn menu_command_result(answer: Option<bool>, depth: usize) -> Result<bool> {
+    match answer {
         Some(true) => Ok(true),
         Some(false) => Err(anyhow!(
             "menu path segment {depth} rejected its native action"
@@ -5102,7 +5135,7 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
 #[cfg(test)]
 mod input_dispatch_tests {
     use super::{
-        accessible_role_name, bounded_for, do_action, run_menu_command, runtime,
+        accessible_role_name, bounded_for, do_action, menu_command_result, runtime,
         write_editable_text, InputMayHaveLanded,
     };
     use std::io::BufRead;
@@ -5476,7 +5509,7 @@ mod input_dispatch_tests {
         let run = |action: &atspi::proxy::action::ActionProxy<'_>, index: i32| {
             bounded_for(
                 Duration::from_millis(600),
-                run_menu_command(action, index, 2),
+                async move { menu_command_result(do_action(action, index).await?, 2) },
                 || Err(anyhow::anyhow!("operation backstop")),
             )
         };

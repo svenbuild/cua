@@ -154,15 +154,20 @@ pub(crate) fn resize_rgba(
     // Every output row depends on the input alone.
     let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(THREADS));
     let share = rows.len().div_ceil(threads);
+    let shares = std::sync::Mutex::new(rows.chunks(share).zip(out.chunks_mut(share * out_stride)));
+    let work = || loop {
+        let next = shares.lock().unwrap().next();
+        let Some((rows, out)) = next else {
+            break;
+        };
+        resize_rows(rows, out);
+    };
     std::thread::scope(|scope| {
-        let mut shares = rows.chunks(share).zip(out.chunks_mut(share * out_stride));
-        let own = shares.next();
-        for (rows, out) in shares {
-            scope.spawn(|| resize_rows(rows, out));
+        for _ in 1..threads {
+            // Without a free thread the others do its share.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
         }
-        if let Some((rows, out)) = own {
-            resize_rows(rows, out);
-        }
+        work();
     });
     Ok(out)
 }

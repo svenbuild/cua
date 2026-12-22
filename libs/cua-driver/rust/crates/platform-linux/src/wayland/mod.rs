@@ -1068,6 +1068,10 @@ fn screencopy_output_pixels(wanted: Option<&str>) -> anyhow::Result<OutputCopy> 
         if mmap_ptr.is_null() || mmap_len == 0 {
             anyhow::bail!("screencopy ready without a backing buffer");
         }
+        anyhow::ensure!(
+            stride >= w as usize * 4,
+            "screencopy buffer has fewer than 4 bytes per pixel"
+        );
         let raw = unsafe { std::slice::from_raw_parts(mmap_ptr as *const u8, mmap_len) };
         let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
         for row in 0..(h as usize) {

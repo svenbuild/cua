@@ -699,9 +699,9 @@ fn pointer_space_from_monitors(
 /// single output this returns `None` and the caller keeps its capture
 /// cascade, whose buffer is that output. With several outputs the generic
 /// capture would copy only the first one, so each powered output is copied
-/// with `grim -o`, scaled to its logical size, and placed at its layout
-/// offset. Areas no powered output covers stay black. The image is exactly
-/// the desktop frame.
+/// on its own (see [`capture_output`]), scaled to its logical size, and placed
+/// at its layout offset. Areas no powered output covers stay black. The image
+/// is exactly the desktop frame.
 ///
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
@@ -758,12 +758,19 @@ pub fn compose_desktop_capture(frame: &DesktopFrame) -> Result<Vec<u8>> {
             .iter()
             .map(|output| {
                 let plain = plain.contains(&output.name);
-                scope.spawn(move || capture_output(&output.name, plain))
+                let capture = move || capture_output(&output.name, plain);
+                // Without a free thread the capture runs here.
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, capture)
+                    .map_err(|_| capture())
             })
             .collect();
         running
             .into_iter()
-            .map(|capture| capture.join().unwrap_or_else(|_| bail!("capture panicked")))
+            .map(|capture| match capture {
+                Ok(thread) => thread.join().unwrap_or_else(|_| bail!("capture panicked")),
+                Err(captured) => captured,
+            })
             .collect()
     });
     let names = frame.outputs.iter().map(|output| output.name.as_str());
