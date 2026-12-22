@@ -61,13 +61,11 @@ impl Tool for CheckPermissionsTool {
         // OpenProcess(GetCurrentProcessId()) didn't help.
         //
         // Pragmatic workaround: shell out to PowerShell and run the same
-        // C# Win32 helper that's verified to return the correct IL. Cost
-        // is one PowerShell spawn (~100-200ms) per check_permissions call,
-        // which is acceptable — check_permissions is a low-frequency,
-        // user-initiated diagnostic, not a hot path.
+        // C# Win32 helper that's verified to return the correct IL. That
+        // takes a second or so, so the daemon does it once.
         const HIGH_IL_RID: u32 = 0x3000;
 
-        let il_rid: Option<u32> = read_self_integrity_level_via_powershell();
+        let il_rid: Option<u32> = self_integrity_level();
 
         let is_elevated = il_rid.map(|r| r >= HIGH_IL_RID).unwrap_or(false);
         let il_name = match il_rid {
@@ -110,6 +108,18 @@ impl Tool for CheckPermissionsTool {
     }
 }
 
+/// This process's integrity level. Windows sets it when the process starts
+/// and the Driver never lowers its own, so the first successful read holds
+/// for the process's lifetime. A failed read is tried again on the next call.
+fn self_integrity_level() -> Option<u32> {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(level) = LEVEL.get() {
+        return Some(*level);
+    }
+    let level = read_self_integrity_level_via_powershell()?;
+    Some(*LEVEL.get_or_init(|| level))
+}
+
 /// Read the current process's token integrity level (RID) by shelling out
 /// to PowerShell and running a P/Invoke-based C# helper. See the long
 /// comment in `CheckPermissionsTool::invoke` for why the in-process
@@ -117,8 +127,7 @@ impl Tool for CheckPermissionsTool {
 ///
 /// Returns `Some(rid)` on success (e.g. `0x3000` for High), `None` if
 /// PowerShell exits non-zero or stdout isn't a u32. Spawns one short-lived
-/// `powershell.exe` process per call; only used from `check_permissions`,
-/// which is a low-frequency, user-initiated diagnostic.
+/// `powershell.exe` process.
 fn read_self_integrity_level_via_powershell() -> Option<u32> {
     let pid = std::process::id();
     // Inline the same C# helper we verified externally on the dogfood VM.

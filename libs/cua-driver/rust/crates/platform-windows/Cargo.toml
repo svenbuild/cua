@@ -78,11 +78,14 @@ windows = { version = "0.61", features = [
     # - Win32_System_RemoteDesktop → ProcessIdToSessionId
     # - Win32_System_StationsAndDesktops → OpenWindowStationW
     "Win32_System_RemoteDesktop",
+    "Wdk_System_Threading",
     "Win32_System_StationsAndDesktops",
     # WinRT for UWP package enumeration via PackageManager.
     "Management_Deployment",
     "ApplicationModel",
     "Foundation_Collections",
+    # The languages that decide a package's display name.
+    "System_UserProfile",
     # Windows.Graphics.Capture (WGC) - the supported way to capture
     # UWP / DirectComposition windows even when they're occluded by
     # another window. PrintWindow returns black for these surfaces,

@@ -765,6 +765,53 @@ fn system_powershell_path() -> Result<PathBuf, BrowserRefusal> {
     Ok(system_directory_path()?.join("WindowsPowerShell\\v1.0\\powershell.exe"))
 }
 
+/// The command line of `pid`, as WMI reports it, without starting a process.
+/// `None` leaves the answer to WMI, which needs the same access to it.
+fn native_command_line(pid: u32) -> Option<String> {
+    use windows::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows::Win32::Foundation::UNICODE_STRING;
+    use windows::Win32::System::Threading::{
+        GetProcessId, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    };
+
+    // The structure, then the text it points to: at most `u16::MAX` bytes.
+    let mut buffer = vec![0u64; (std::mem::size_of::<UNICODE_STRING>() + 0x1_0000) / 8];
+    let size = std::mem::size_of_val(buffer.as_slice()) as u32;
+    let access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+    // SAFETY: the kernel writes at most `size` bytes to `buffer`, which is
+    // aligned for the structure and outlives the handle.
+    let (same_process, status) = unsafe {
+        let handle = OpenProcess(access, false, pid).ok()?;
+        // Windows ignores the two low bits of a process id.
+        let same_process = GetProcessId(handle) == pid;
+        let status = NtQueryInformationProcess(
+            handle,
+            ProcessCommandLineInformation,
+            buffer.as_mut_ptr().cast(),
+            size,
+            std::ptr::null_mut(),
+        );
+        let _ = CloseHandle(handle);
+        (same_process, status)
+    };
+    if !same_process || status.is_err() {
+        return None;
+    }
+    // SAFETY: the call succeeded, so the structure is filled in and its text
+    // lies in `buffer`.
+    let text = unsafe {
+        let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+        if text.Buffer.is_null() {
+            return None;
+        }
+        std::slice::from_raw_parts(text.Buffer.0, usize::from(text.Length) / 2)
+    };
+    let text = String::from_utf16_lossy(text).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
 async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
     let powershell = system_powershell_path()?;
     let script = format!(
@@ -805,12 +852,67 @@ async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
     Ok(command_line)
 }
 
+/// The executable name of a running browser process, and whether it is an
+/// Electron app.
+async fn browser_process(pid: u32) -> Result<(String, bool), BrowserRefusal> {
+    tokio::task::spawn_blocking(move || {
+        let name = crate::win32::list_processes()
+            .into_iter()
+            .find(|process| process.pid == pid)
+            .map(|process| process.name)?;
+        let electron_app = process_identity(pid)
+            .ok()
+            .and_then(|(_, executable)| executable)
+            .is_some_and(|executable| is_electron_app_layout(std::path::Path::new(&executable)));
+        Some((name, electron_app))
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| {
+        BrowserRefusal::new(
+            BrowserRefusalCode::BrowserBindingStale,
+            format!("browser process {pid} is no longer available"),
+        )
+    })
+}
+
+fn product_kind(name: &str, electron_app: bool) -> BrowserProduct {
+    if electron_app {
+        BrowserProduct::Electron
+    } else {
+        browser_product(name)
+    }
+}
+
 async fn active_port_endpoint(
     pid: u32,
     product: BrowserProduct,
 ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
+    active_port_endpoint_from(pid, product, browser_command_line(pid).await).await
+}
+
+/// The approved endpoint, when the browser still serves exactly this one. It
+/// asks for the same proof as [`active_port_endpoint`], just as fresh, but
+/// starts no process. `None` proves nothing: the caller then takes the long
+/// way, whose time a browser that is starting or reconnecting may need.
+async fn unchanged_endpoint(pid: u32, expected_ws_url: &str) -> Option<OwnedEndpoint> {
+    let command_line = native_command_line(pid)?;
+    let (name, electron_app) = browser_process(pid).await.ok()?;
+    active_port_endpoint_from(pid, product_kind(&name, electron_app), Ok(command_line))
+        .await
+        .ok()
+        .flatten()
+        .filter(|endpoint| endpoint.ws_url == expected_ws_url)
+}
+
+async fn active_port_endpoint_from(
+    pid: u32,
+    product: BrowserProduct,
+    command_line: Result<String, BrowserRefusal>,
+) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
     let default = default_user_data_dir(product);
-    let user_data_dir = match browser_command_line(pid).await {
+    let user_data_dir = match command_line {
         Ok(command_line) => user_data_dir_from_command_line(&command_line, default.clone())?,
         Err(_) => default,
     };
@@ -2106,35 +2208,10 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 format!("pid {pid} is outside the Windows process-id range"),
             )
         })?;
-        let (name, electron_app) = tokio::task::spawn_blocking(move || {
-            let name = crate::win32::list_processes()
-                .into_iter()
-                .find(|process| process.pid == pid_u32)
-                .map(|process| process.name)?;
-            let electron_app = process_identity(pid_u32)
-                .ok()
-                .and_then(|(_, executable)| executable)
-                .is_some_and(|executable| {
-                    is_electron_app_layout(std::path::Path::new(&executable))
-                });
-            Some((name, electron_app))
-        })
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("browser process {pid} is no longer available"),
-            )
-        })?;
+        let (name, electron_app) = browser_process(pid_u32).await?;
         let chromium = electron_app || is_chromium(&name);
         let gecko = is_firefox(&name);
-        let product_kind = if electron_app {
-            BrowserProduct::Electron
-        } else {
-            browser_product(&name)
-        };
+        let product_kind = product_kind(&name, electron_app);
         let command_line = if chromium {
             browser_command_line(pid_u32).await.ok()
         } else {
@@ -2340,6 +2417,9 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 "the approved existing-profile endpoint is not loopback-only",
             ));
         };
+        if let Some(endpoint) = unchanged_endpoint(pid_u32, expected_ws_url).await {
+            return Ok(Some(endpoint));
+        }
         let classification = self.classify_browser(pid).await?;
         if let Some(endpoint) = active_port_endpoint(pid_u32, classification.product_kind).await? {
             if endpoint.ws_url != expected_ws_url {
@@ -3827,6 +3907,62 @@ mod tests {
         assert_eq!(
             select_provisional_setup_port(&[9222], &[9222], false).unwrap(),
             None
+        );
+    }
+
+    /// A child that waits for its input, with an awkward command line.
+    fn waiting_child() -> std::process::Child {
+        std::process::Command::new("cmd.exe")
+            .raw_arg(
+                r#"/d /q /c set /p x= & rem "--user-data-dir=C:\Profile\Jörg  Ünal" \"q\" 日本 "#,
+            )
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_native_command_line_is_the_one_wmi_reports() {
+        let mut child = waiting_child();
+        for pid in [child.id(), std::process::id()] {
+            let wmi = browser_command_line(pid).await.unwrap();
+            assert_eq!(native_command_line(pid), Some(wmi));
+            assert_eq!(native_command_line(pid + 1), None, "not a process id");
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        // `child` still holds a handle to the process that has ended.
+        assert_eq!(native_command_line(child.id()), None);
+    }
+
+    /// The command line reads of one endpoint check: two before, one now.
+    /// `cargo test -p platform-windows --release --lib command_line_time -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "a benchmark"]
+    async fn command_line_time() {
+        let mut child = waiting_child();
+        let mut samples = [Vec::new(), Vec::new()];
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let _ = browser_command_line(child.id()).await;
+            let wmi = browser_command_line(child.id()).await.unwrap();
+            samples[0].push(start.elapsed().as_secs_f64() * 1e3);
+            let start = std::time::Instant::now();
+            let native = native_command_line(child.id()).unwrap();
+            samples[1].push(start.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(native, wmi);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let [old, new] = samples.map(|mut samples| {
+            samples.sort_by(f64::total_cmp);
+            (samples[5], samples[9])
+        });
+        println!(
+            "command line for one check: median {:.1} -> {:.3} ms, slowest {:.1} -> {:.3} ms",
+            old.0, new.0, old.1, new.1
         );
     }
 

@@ -458,36 +458,18 @@ pub(crate) fn build_layout_index(snapshot: &Value, metrics: &Value) -> LayoutInd
             continue;
         };
         let layout = document.get("layout").unwrap_or(&Value::Null);
-        let node_indices = layout
-            .get("nodeIndex")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let bounds = layout
-            .get("bounds")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let styles = layout
-            .get("styles")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let paint_orders = layout
-            .get("paintOrders")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let client_rects = layout
-            .get("clientRects")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let scroll_rects = layout
-            .get("scrollRects")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let array = |name: &str| {
+            layout
+                .get(name)
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice)
+        };
+        let node_indices = array("nodeIndex");
+        let bounds = array("bounds");
+        let styles = array("styles");
+        let paint_orders = array("paintOrders");
+        let client_rects = array("clientRects");
+        let scroll_rects = array("scrollRects");
 
         for (layout_idx, node_index) in node_indices.iter().enumerate() {
             let Some(node_index) = node_index.as_u64().and_then(|v| usize::try_from(v).ok()) else {
@@ -644,6 +626,27 @@ pub(crate) fn compose_accessibility_tree(
 }
 
 fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &LayoutIndex) {
+    // Which boxes can cover anything does not depend on what they cover, and
+    // only a few on a page can. Compare each target with those alone.
+    let overlays: Vec<(i64, i64, Rect)> = layout
+        .nodes
+        .iter()
+        .filter(|(_, overlay)| {
+            overlay
+                .styles
+                .get("position")
+                .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"))
+                && overlay
+                    .styles
+                    .get("pointer-events")
+                    .is_none_or(|value| value != "none")
+                && !layout_hidden(overlay)
+        })
+        .filter_map(|(&backend, overlay)| {
+            let bounds = overlay.bounds.filter(|bounds| bounds.has_area())?;
+            Some((backend, overlay.paint_order?, bounds))
+        })
+        .collect();
     for node in nodes {
         if node.visibility != BrowserVisibility::InViewport {
             continue;
@@ -657,27 +660,11 @@ fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &Lay
         let (Some(target_bounds), Some(target_paint)) = (target.bounds, target.paint_order) else {
             continue;
         };
-        let covered = layout.nodes.iter().any(|(&backend, overlay)| {
-            if backend == target_backend
-                || dom.shares_dom_branch(backend, target_backend)
-                || overlay
-                    .paint_order
-                    .is_none_or(|paint| paint <= target_paint)
-                || !overlay
-                    .styles
-                    .get("position")
-                    .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"))
-                || overlay
-                    .styles
-                    .get("pointer-events")
-                    .is_some_and(|value| value == "none")
-                || layout_hidden(overlay)
-            {
-                return false;
-            }
-            overlay
-                .bounds
-                .is_some_and(|bounds| bounds.has_area() && bounds.covers(target_bounds))
+        let covered = overlays.iter().any(|&(backend, paint, bounds)| {
+            paint > target_paint
+                && backend != target_backend
+                && bounds.covers(target_bounds)
+                && !dom.shares_dom_branch(backend, target_backend)
         });
         if covered {
             node.visibility = BrowserVisibility::PageOccluded;
@@ -1275,6 +1262,286 @@ mod tests {
             BrowserVisibility::InViewport
         );
         assert_eq!(layout_to_css_scale(&snapshot, &json!({})), 1.0);
+    }
+
+    /// The occlusion rule as first written: every visible node against every
+    /// box on the page.
+    fn occlusion_of_every_pair(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &LayoutIndex) {
+        for node in nodes {
+            if node.visibility != BrowserVisibility::InViewport {
+                continue;
+            }
+            let Some(target_backend) = node.backend_node_id else {
+                continue;
+            };
+            let Some(target) = layout.nodes.get(&target_backend) else {
+                continue;
+            };
+            let (Some(target_bounds), Some(target_paint)) = (target.bounds, target.paint_order)
+            else {
+                continue;
+            };
+            let covered = layout.nodes.iter().any(|(&backend, overlay)| {
+                if backend == target_backend
+                    || dom.shares_dom_branch(backend, target_backend)
+                    || overlay
+                        .paint_order
+                        .is_none_or(|paint| paint <= target_paint)
+                    || !overlay
+                        .styles
+                        .get("position")
+                        .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"))
+                    || overlay
+                        .styles
+                        .get("pointer-events")
+                        .is_some_and(|value| value == "none")
+                    || layout_hidden(overlay)
+                {
+                    return false;
+                }
+                overlay
+                    .bounds
+                    .is_some_and(|bounds| bounds.has_area() && bounds.covers(target_bounds))
+            });
+            if covered {
+                node.visibility = BrowserVisibility::PageOccluded;
+            }
+        }
+    }
+
+    /// Chrome's three answers for a page of `rows` table rows, with a fixed
+    /// header, a dialog and absolutely positioned badges over some rows.
+    struct TestPage {
+        dom: Value,
+        snapshot: Value,
+        metrics: Value,
+        ax: Value,
+    }
+
+    impl TestPage {
+        fn new(rows: usize) -> Self {
+            /// Node id, bounds, and one index into `strings` per style.
+            type LayoutBox = (i64, [f64; 4], [usize; 9]);
+            const DEPTH: usize = 12;
+            let mut state = 0x1357_9bdf_u32;
+            let mut random = move |below: u32| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state % below
+            };
+            let strings = [
+                "block", "visible", "1", "auto", "static", "absolute", "fixed", "none", "hidden",
+            ];
+            let mut layout: Vec<LayoutBox> = Vec::new();
+            let mut ax: Vec<Value> = Vec::new();
+            let plain = [0, 1, 2, 3, 3, 4, 3, 1, 1];
+            let mut next = 0;
+            let mut add =
+                |parent: Option<i64>, role: &str, bounds: [f64; 4], styles: [usize; 9]| {
+                    next += 1;
+                    layout.push((next, bounds, styles));
+                    ax.push(json!({
+                        "nodeId": next.to_string(),
+                        "parentId": parent.map(|id| id.to_string()),
+                        "backendDOMNodeId": next,
+                        "role": {"value": role},
+                        "name": {"value": format!("{role} {next}")},
+                    }));
+                    next
+                };
+            let element = |id: i64, tag: &str, children: Vec<Value>| {
+                json!({
+                    "nodeType": 1, "nodeName": tag, "backendNodeId": id,
+                    "attributes": ["class", "cell wide"], "children": children,
+                })
+            };
+            let height = rows as f64 * 24.0;
+            let mut chain = vec![add(None, "RootWebArea", [0.0, 0.0, 1280.0, height], plain)];
+            for _ in 1..DEPTH {
+                let parent = chain.last().copied();
+                chain.push(add(parent, "generic", [0.0, 0.0, 1280.0, height], plain));
+            }
+            let table = chain.last().copied();
+            let mut children = Vec::new();
+            for row in 0..rows {
+                let y = row as f64 * 24.0;
+                let line = add(table, "row", [0.0, y, 1280.0, 24.0], plain);
+                let mut cells = Vec::new();
+                for column in 0..6 {
+                    let x = f64::from(column) * 200.0;
+                    let cell = add(Some(line), "cell", [x, y, 200.0, 24.0], plain);
+                    let link = add(Some(cell), "link", [x + 4.0, y + 2.0, 90.0, 20.0], plain);
+                    let mut inside = vec![element(link, "A", vec![])];
+                    if random(20) == 0 {
+                        let mut styles = plain;
+                        styles[5] = 5;
+                        styles[3] = if random(3) == 0 { 7 } else { 3 };
+                        styles[1] = if random(4) == 0 { 8 } else { 1 };
+                        let over = [x + 100.0 * f64::from(random(2)), y, 100.0, 24.0];
+                        inside.push(element(
+                            add(Some(cell), "note", over, styles),
+                            "SPAN",
+                            vec![],
+                        ));
+                    }
+                    cells.push(element(cell, "TD", inside));
+                }
+                children.push(element(line, "TR", cells));
+            }
+            let mut fixed = plain;
+            fixed[5] = 6;
+            for bounds in [[0.0, 0.0, 1280.0, 56.0], [400.0, 200.0, 480.0, 300.0]] {
+                let id = add(Some(chain[1]), "dialog", bounds, fixed);
+                children.push(element(id, "DIV", vec![]));
+            }
+            let mut root = children;
+            for id in chain.iter().rev() {
+                root = vec![element(*id, "DIV", root)];
+            }
+            let pick =
+                |part: fn(&LayoutBox) -> Value| -> Vec<Value> { layout.iter().map(part).collect() };
+            Self {
+                dom: json!({"nodeType": 9, "nodeName": "#document", "children": root}),
+                snapshot: json!({
+                    "strings": strings,
+                    "documents": [{
+                        "contentWidth": 1280.0,
+                        "nodes": {"backendNodeId": pick(|node| json!(node.0))},
+                        "layout": {
+                            "nodeIndex": (0..layout.len()).collect::<Vec<_>>(),
+                            "bounds": pick(|node| json!(node.1)),
+                            "clientRects": pick(|node| json!(node.1)),
+                            "scrollRects": pick(|node| json!(node.1)),
+                            "styles": pick(|node| json!(node.2)),
+                            "paintOrders": (0..layout.len()).collect::<Vec<_>>(),
+                        },
+                    }],
+                }),
+                metrics: json!({
+                    "cssContentSize": {"width": 1280.0, "height": height},
+                    "cssVisualViewport": {
+                        "pageX": 0.0, "pageY": 0.0, "clientWidth": 1280.0, "clientHeight": 900.0,
+                    },
+                }),
+                ax: json!({"nodes": ax}),
+            }
+        }
+
+        /// The snapshot document, with the visibility each node has before
+        /// the occlusion rule runs.
+        fn before_occlusion(&self) -> (Vec<SemanticNode>, DomIndex, LayoutIndex) {
+            let dom = build_dom_index(&self.dom);
+            let layout = build_layout_index(&self.snapshot, &self.metrics);
+            let viewport = parse_viewport(&self.metrics);
+            let mut nodes =
+                compose_accessibility_tree(&self.ax, &dom, &layout, &viewport, frame()).nodes;
+            for node in &mut nodes {
+                let id = node.backend_node_id;
+                node.visibility = classify_visibility(
+                    id.and_then(|id| dom.nodes.get(&id)),
+                    id.and_then(|id| layout.nodes.get(&id)),
+                    &viewport,
+                );
+            }
+            (nodes, dom, layout)
+        }
+    }
+
+    #[test]
+    fn occlusion_matches_the_check_of_every_pair() {
+        let (nodes, dom, layout) = TestPage::new(60).before_occlusion();
+        let mut expected = nodes.clone();
+        occlusion_of_every_pair(&mut expected, &dom, &layout);
+        let mut actual = nodes;
+        apply_page_occlusion(&mut actual, &dom, &layout);
+        let seen = |nodes: &[SemanticNode]| -> Vec<_> {
+            nodes
+                .iter()
+                .map(|n| (n.ax_id.clone(), n.visibility))
+                .collect()
+        };
+        assert_eq!(seen(&actual), seen(&expected));
+        let covered = |nodes: &[SemanticNode]| {
+            let hidden = |n: &&SemanticNode| n.visibility == BrowserVisibility::PageOccluded;
+            nodes.iter().filter(hidden).count()
+        };
+        assert!(covered(&actual) > 20 && covered(&actual) < actual.len() / 2);
+    }
+
+    /// Time of the occlusion check, as first written and now, in turn, and of
+    /// a whole page snapshot, each after Chrome has answered, and of the copies
+    /// a snapshot and an action on it made before. `CUA_PAGE` names
+    /// a JSON file with Chrome's answers for a real page (`dom`, `snapshot`,
+    /// `metrics`, `ax`) to use in place of the generated ones:
+    /// `cargo test -p cua-driver-core --release --lib snapshot_time -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn snapshot_time() {
+        type Rule = fn(&mut [SemanticNode], &DomIndex, &LayoutIndex);
+        let pages = match std::env::var("CUA_PAGE") {
+            Ok(path) => {
+                let mut page: Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let mut take = |name: &str| page[name].take();
+                vec![TestPage {
+                    dom: take("dom"),
+                    snapshot: take("snapshot"),
+                    metrics: take("metrics"),
+                    ax: take("ax"),
+                }]
+            }
+            Err(_) => [15, 50, 150].map(TestPage::new).into(),
+        };
+        for page in pages {
+            let (nodes, dom, layout) = page.before_occlusion();
+            let rules: [Rule; 2] = [occlusion_of_every_pair, apply_page_occlusion];
+            let viewport = parse_viewport(&page.metrics);
+            let document = compose_accessibility_tree(&page.ax, &dom, &layout, &viewport, frame());
+            let mut samples = [const { Vec::new() }; 5];
+            for turn in 0..10 {
+                let mut results = [Vec::new(), Vec::new()];
+                for which in [turn % 2, 1 - turn % 2] {
+                    let mut nodes = nodes.clone();
+                    let start = std::time::Instant::now();
+                    rules[which](&mut nodes, &dom, &layout);
+                    samples[which].push(start.elapsed().as_secs_f64() * 1e3);
+                    results[which] = nodes.iter().map(|node| node.visibility).collect();
+                }
+                assert_eq!(results[0], results[1]);
+                let start = std::time::Instant::now();
+                std::hint::black_box(page.before_occlusion());
+                samples[2].push(start.elapsed().as_secs_f64() * 1e3);
+                // Copies made before: of each answer, of the DOM once more,
+                // and of the stored page at each lookup of its target.
+                let start = std::time::Instant::now();
+                let answers = (page.dom.clone(), page.snapshot.clone(), page.ax.clone());
+                std::hint::black_box((answers, page.dom.clone()));
+                samples[3].push(start.elapsed().as_secs_f64() * 1e3);
+                let start = std::time::Instant::now();
+                std::hint::black_box(document.clone());
+                samples[4].push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            let [old, new, whole, answers, stored] = samples.map(|mut samples| {
+                samples.sort_by(f64::total_cmp);
+                (samples[5], samples[9])
+            });
+            let visible = |node: &&SemanticNode| node.visibility == BrowserVisibility::InViewport;
+            println!(
+                "{} boxes, {} nodes in view: occlusion median {:.1} -> {:.1} ms, \
+                 slowest {:.1} -> {:.1} ms; whole snapshot now {:.1} ms; \
+                 copies no longer made: answers {:.1} ms, stored page {:.1} ms per lookup",
+                layout.nodes.len(),
+                nodes.iter().filter(visible).count(),
+                old.0,
+                new.0,
+                old.1,
+                new.1,
+                whole.0,
+                answers.0,
+                stored.0
+            );
+        }
     }
 
     #[test]

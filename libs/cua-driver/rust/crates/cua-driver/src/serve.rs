@@ -1344,6 +1344,13 @@ async fn authenticated_connection(
                 },
                 None => DaemonResponse::ok(serde_json::json!({"closed": true})),
             },
+            crate::telemetry::RELAY_CLI_COMPLETED => {
+                if crate::telemetry::relay_cli_completed(req.args.unwrap_or_default()) {
+                    DaemonResponse::ok(serde_json::json!({"queued": true}))
+                } else {
+                    DaemonResponse::err("telemetry event not taken", 65)
+                }
+            }
             "sessions_list" => DaemonResponse::ok(reg.operator_sessions_json()),
             "session_begin" if fresh => {
                 if let Some(sid) = req.session_id {

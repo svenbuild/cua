@@ -6,7 +6,7 @@
 //! All three platform crates depend on cursor-overlay, so this is the natural
 //! home for a pure-Rust crop + JPEG-encode helper.
 
-use image::{imageops::FilterType, DynamicImage, GenericImageView};
+use image::{DynamicImage, GenericImageView};
 
 /// Result of a crop-and-encode operation; carries coordinate metadata so callers
 /// can translate zoom-image pixel coordinates back to full-window pixel coordinates.
@@ -47,6 +47,31 @@ pub fn crop_png_to_jpeg(
     max_width: u32,
 ) -> anyhow::Result<CropResult> {
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)?;
+    crop_to_jpeg(&img, x1, y1, x2, y2, max_width)
+}
+
+/// [`crop_png_to_jpeg`] for a capture that is still raw pixels.
+pub fn crop_frame_to_jpeg(
+    frame: cua_driver_core::image_utils::RgbaFrame,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    max_width: u32,
+) -> anyhow::Result<CropResult> {
+    let img = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        .ok_or_else(|| anyhow::anyhow!("invalid RGBA buffer"))?;
+    crop_to_jpeg(&DynamicImage::ImageRgba8(img), x1, y1, x2, y2, max_width)
+}
+
+fn crop_to_jpeg(
+    img: &DynamicImage,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    max_width: u32,
+) -> anyhow::Result<CropResult> {
     let (img_w, img_h) = img.dimensions();
 
     // Region dimensions (at least 1px to avoid divide-by-zero).
@@ -71,7 +96,7 @@ pub fn crop_png_to_jpeg(
     let out: DynamicImage = if cw > max_width {
         let scale = max_width as f64 / cw as f64;
         let new_h = ((ch as f64) * scale).round().max(1.0) as u32;
-        cropped.resize_exact(max_width, new_h, FilterType::Lanczos3)
+        cua_driver_core::image_utils::resize_lanczos3(&cropped, max_width, new_h)
     } else {
         cropped
     };

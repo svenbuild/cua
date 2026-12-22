@@ -311,6 +311,24 @@ pub fn send_request(socket_path: &str, request: &DaemonRequest) -> anyhow::Resul
     exchange(socket_path, request, REPLY_DEADLINE)
 }
 
+/// No connection to the daemon, so it has not seen the request.
+#[derive(Debug, thiserror::Error)]
+#[error("connect to {socket_path}: {error}")]
+pub struct NotConnected {
+    socket_path: String,
+    error: std::io::Error,
+}
+
+/// [`send_request`] that gives up after `reply_deadline`, connecting included.
+#[cfg(any(unix, windows))]
+pub fn send_request_within(
+    socket_path: &str,
+    request: &DaemonRequest,
+    reply_deadline: Duration,
+) -> anyhow::Result<DaemonResponse> {
+    exchange(socket_path, request, reply_deadline)
+}
+
 #[cfg(any(unix, windows))]
 fn exchange(
     socket_path: &str,
@@ -324,7 +342,10 @@ fn exchange(
     let reply_by = std::time::Instant::now() + reply_deadline;
     let mut client =
         LocalIpcClient::connect(socket_path, ConnectPolicy::REQUEST.within(reply_deadline))
-            .map_err(|error| anyhow::anyhow!("connect to {socket_path}: {error}"))?;
+            .map_err(|error| NotConnected {
+                socket_path: socket_path.to_owned(),
+                error,
+            })?;
     let response_line = client
         .exchange_line(serde_json::to_string(request)?.as_bytes(), reply_by)
         .map_err(|error| match error {
@@ -341,6 +362,15 @@ fn exchange(
 #[cfg(not(any(unix, windows)))]
 pub fn send_request(socket_path: &str, _request: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
     anyhow::bail!("daemon client not supported on this platform (socket path: {socket_path})");
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn send_request_within(
+    socket_path: &str,
+    request: &DaemonRequest,
+    _reply_deadline: Duration,
+) -> anyhow::Result<DaemonResponse> {
+    send_request(socket_path, request)
 }
 
 #[cfg(test)]

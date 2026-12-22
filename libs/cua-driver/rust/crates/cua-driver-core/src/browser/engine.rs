@@ -2584,7 +2584,7 @@ impl BrowserEngine {
             )
             .await
             .map_err(|e| route_err("DOM.getDocument failed", e))?;
-        let root = doc.get("root").cloned().unwrap_or(Value::Null);
+        let root = doc.get("root").unwrap_or(&Value::Null);
         let url = root
             .get("documentURL")
             .and_then(Value::as_str)
@@ -2604,7 +2604,7 @@ impl BrowserEngine {
             .get("frameId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        collect_interactive(&root, root_frame_id.as_deref(), true, &mut collected);
+        collect_interactive(root, root_frame_id.as_deref(), true, &mut collected);
 
         let mut entries: Vec<RefEntry> = Vec::new();
         for c in collected {
@@ -2665,14 +2665,14 @@ impl BrowserEngine {
                         else {
                             continue;
                         };
-                        let child_root = child_doc.get("root").cloned().unwrap_or(Value::Null);
+                        let child_root = child_doc.get("root").unwrap_or(&Value::Null);
                         let child_root_frame = child_root
                             .get("frameId")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
                         let mut child_collected = Vec::new();
                         collect_interactive(
-                            &child_root,
+                            child_root,
                             child_root_frame.as_deref(),
                             true,
                             &mut child_collected,
@@ -2788,7 +2788,7 @@ impl BrowserEngine {
         tree: Option<&LocalFrameTree>,
         oopif_target_id: Option<&str>,
     ) -> Result<SemanticDocument, BrowserRefusal> {
-        let root = document.get("root").cloned().unwrap_or(Value::Null);
+        let root = document.get("root").unwrap_or(&Value::Null);
         let styles = SEMANTIC_COMPUTED_STYLES
             .iter()
             .map(|value| Value::String((*value).to_owned()))
@@ -2806,7 +2806,7 @@ impl BrowserEngine {
             conn.call(Some(cdp_session), "Page.getLayoutMetrics", json!({})),
         )
         .map_err(|error| route_err("semantic layout collection failed", error))?;
-        let dom = build_dom_index(&root);
+        let dom = build_dom_index(root);
         let layout = build_layout_index(&layout, &metrics);
         let viewport = parse_viewport(&metrics);
 
@@ -3157,7 +3157,7 @@ impl BrowserEngine {
         let conn = self.connection_for_record(session, &record).await?;
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
         let (document, document_complete) = self.semantic_document(&conn, &cdp_session).await?;
-        let root = document.get("root").cloned().unwrap_or(Value::Null);
+        let root = document.get("root").unwrap_or(&Value::Null);
         let url = root
             .get("documentURL")
             .and_then(Value::as_str)
@@ -3328,7 +3328,7 @@ impl BrowserEngine {
                             generation: record.generation,
                             url,
                             refs,
-                            semantic: Some(semantic),
+                            semantic: Some(Arc::new(semantic)),
                             semantic_root_identity,
                             continuations,
                         },

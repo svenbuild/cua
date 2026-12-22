@@ -19,6 +19,7 @@
 //! No public API removed: the platform `capture.rs` modules re-export
 //! the same function names so existing callers keep compiling.
 
+use crate::lanczos;
 use anyhow::{anyhow, bail, Result};
 use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat};
 
@@ -200,8 +201,7 @@ impl CapturedImage {
             .ok_or_else(|| anyhow!("invalid RGBA buffer for w={w} h={h}"))?;
         let mut img = DynamicImage::ImageRgba8(buffer);
         if needs_resize(w, h, max_dim) {
-            let (new_w, new_h) = resized_dimensions(w, h, max_dim);
-            img = img.resize(new_w, new_h, image::imageops::FilterType::Lanczos3);
+            img = downscale(&img, max_dim);
         }
         let (out_w, out_h) = (img.width(), img.height());
         let mut out = Vec::new();
@@ -225,12 +225,46 @@ fn needs_resize(w: u32, h: u32, max_dim: u32) -> bool {
 }
 
 /// Dimensions after scaling the long edge down to `max_dim`, aspect kept.
+///
+/// The second scaling is the one `DynamicImage::resize` applies to fit the
+/// target box, so the result has the dimensions that call gives.
 fn resized_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
-    let scale = (max_dim as f64) / (w.max(h) as f64);
+    let (w, h) = (f64::from(w), f64::from(h));
+    let scale = f64::from(max_dim) / w.max(h);
+    let scale = f64::min((w * scale).round() / w, (h * scale).round() / h);
     (
-        (w as f64 * scale).round() as u32,
-        (h as f64 * scale).round() as u32,
+        ((w * scale).round() as u32).max(1),
+        ((h * scale).round() as u32).max(1),
     )
+}
+
+/// `img.resize_exact(width, height, FilterType::Lanczos3)`: the same pixels,
+/// several times faster for 8-bit RGB and RGBA.
+pub fn resize_lanczos3(img: &DynamicImage, width: u32, height: u32) -> DynamicImage {
+    let (from, to) = ((img.width(), img.height()), (width, height));
+    let resized = match img {
+        // Debug builds optimize `image` but not this crate (see Cargo.toml).
+        _ if cfg!(debug_assertions) => None,
+        // A crop past the edge has no pixels; `image` gives a blank picture.
+        _ if from.0 == 0 || from.1 == 0 => None,
+        DynamicImage::ImageRgba8(pixels) => {
+            ImageBuffer::from_raw(width, height, lanczos::resize::<4>(pixels, from, to))
+                .map(DynamicImage::ImageRgba8)
+        }
+        DynamicImage::ImageRgb8(pixels) => {
+            ImageBuffer::from_raw(width, height, lanczos::resize::<3>(pixels, from, to))
+                .map(DynamicImage::ImageRgb8)
+        }
+        _ => None,
+    };
+    resized
+        .unwrap_or_else(|| img.resize_exact(width, height, image::imageops::FilterType::Lanczos3))
+}
+
+/// Scale an image down to a `max_dim` long edge, aspect kept.
+fn downscale(img: &DynamicImage, max_dim: u32) -> DynamicImage {
+    let (width, height) = resized_dimensions(img.width(), img.height(), max_dim);
+    resize_lanczos3(img, width, height)
 }
 
 // ── Downscale ─────────────────────────────────────────────────────────────
@@ -280,7 +314,6 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     if !needs_resize(w, h, max_dim) {
         return Ok(png_bytes.to_vec());
     }
-    let (new_w, new_h) = resized_dimensions(w, h, max_dim);
 
     let cursor = std::io::Cursor::new(png_bytes);
     let decoder = image::codecs::png::PngDecoder::new(cursor)?;
@@ -298,7 +331,7 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
         _ => bail!("unsupported color type for resize: {color:?}"),
     };
 
-    let resized = img.resize(new_w, new_h, image::imageops::FilterType::Lanczos3);
+    let resized = downscale(&img, max_dim);
     let mut out = Vec::new();
     resized.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
     Ok(out)
@@ -494,6 +527,25 @@ pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Raw BGRA bytes (top-down, row-major), as GDI and WGC deliver them, as an
+/// RGBA frame. Swaps the channels in place.
+pub fn frame_from_bgra(mut bgra: Vec<u8>, width: u32, height: u32) -> Result<RgbaFrame> {
+    if bgra.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        bail!(
+            "frame_from_bgra: buffer size {} != w({width}) * h({height}) * 4",
+            bgra.len()
+        );
+    }
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2); // B ↔ R
+    }
+    Ok(RgbaFrame {
+        width,
+        height,
+        rgba: bgra,
+    })
+}
+
 /// Encode raw BGRA bytes (top-down, row-major) as a PNG.
 ///
 /// Windows GDI gives us BGRA; we swap channels in-place then defer to
@@ -545,6 +597,51 @@ mod tests {
             let expected = resize_png_if_needed(&png, max_dim).unwrap();
             assert_eq!(bytes, expected, "max_dim {max_dim}");
             assert_eq!((w, h), png_dimensions(&expected).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_crop_without_pixels_resizes_to_a_blank_picture() {
+        let crop = DynamicImage::new_rgba8(8, 8).crop_imm(2, 8, 6, 1);
+        assert_eq!((crop.width(), crop.height()), (6, 0));
+        let resized = resize_lanczos3(&crop, 3, 1);
+        assert_eq!(resized.as_bytes(), [0; 12]);
+    }
+
+    /// The delivered PNG is the one `DynamicImage::resize` gives, byte for
+    /// byte, whichever way the capture came in.
+    #[test]
+    fn a_downscaled_capture_matches_the_image_crate() {
+        for (width, height) in [(300, 200), (200, 301), (511, 97), (1000, 3)] {
+            let frame = gradient_frame(width, height);
+            let png = encode_rgba_to_png(&frame.rgba, width, height).unwrap();
+            for max_dim in [250, 120, 77, 1] {
+                if !needs_resize(width, height, max_dim) {
+                    continue;
+                }
+                let scale = f64::from(max_dim) / f64::from(width.max(height));
+                let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png).unwrap();
+                let mut expected = Vec::new();
+                decoded
+                    .resize(
+                        (f64::from(width) * scale).round() as u32,
+                        (f64::from(height) * scale).round() as u32,
+                        image::imageops::FilterType::Lanczos3,
+                    )
+                    .write_to(&mut std::io::Cursor::new(&mut expected), ImageFormat::Png)
+                    .unwrap();
+                let case = format!("{width}x{height} at {max_dim}");
+                assert!(
+                    resize_png_if_needed(&png, max_dim).unwrap() == expected,
+                    "PNG capture {case}"
+                );
+                let mut bgra = frame.rgba.clone();
+                bgra.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+                let raw = CapturedImage::Rgba(frame_from_bgra(bgra, width, height).unwrap());
+                let (bytes, w, h) = raw.encode(max_dim, ScreenshotEncoding::Png).unwrap();
+                assert!(bytes == expected, "raw capture {case}");
+                assert_eq!((w, h), png_dimensions(&expected).unwrap(), "{case}");
+            }
         }
     }
 

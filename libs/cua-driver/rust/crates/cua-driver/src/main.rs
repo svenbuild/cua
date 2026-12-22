@@ -146,20 +146,41 @@ fn configure_startup_permission_mode(
 /// including validation failures and legacy `process::exit` paths. Delivery is
 /// delegated to a detached, no-output worker after the child exits, so network
 /// latency is never added to the foreground command.
-fn maybe_wrap_finite_command() {
+///
+/// On Windows, where starting that child takes longer than the work of a
+/// short command, the commands `cli` handles by itself run in this process.
+/// Their exits all pass through `cli`'s own `exit`, the broken-pipe hook or
+/// `main`, which report them. Returns whether this process observes its own
+/// command that way.
+fn maybe_wrap_finite_command() -> bool {
     if telemetry::is_wrapped_cli_child() {
-        return;
+        return false;
     }
     let Some(command_name) = cli::finite_command_name_from_argv() else {
-        return;
+        return false;
     };
     let tool_name = cli::finite_tool_name_from_argv();
     let computer_action = cli::finite_computer_action_from_argv();
     let operation = cli::finite_operation_from_argv();
     let client_kind = cli::finite_client_kind_from_argv();
+    let short = matches!(
+        command_name,
+        "call" | "config" | "describe" | "list_tools" | "manifest"
+    );
+    if cfg!(windows) && short {
+        telemetry::begin_cli_run(
+            command_name,
+            tool_name,
+            computer_action,
+            operation,
+            client_kind,
+        );
+        telemetry::spawn_first_run_registration_worker();
+        return true;
+    }
     telemetry::spawn_first_run_registration_worker();
     let Ok(executable) = std::env::current_exe() else {
-        return;
+        return false;
     };
     let started_at = std::time::Instant::now();
     let status = std::process::Command::new(executable)
@@ -167,7 +188,7 @@ fn maybe_wrap_finite_command() {
         .env(telemetry::cli_wrapped_child_env(), "1")
         .status();
     let Ok(status) = status else {
-        return;
+        return false;
     };
     let exit_code = broken_pipe::shell_exit_code(status);
     telemetry::spawn_cli_completion_worker(
@@ -519,7 +540,9 @@ fn main() -> std::process::ExitCode {
         return exit_code(code);
     }
     init_logging();
+    let _report_panic = ReportPanic;
     let code = dispatch();
+    telemetry::finish_cli_run(code);
     // The one flush point: every command that returns here gives
     // already-enqueued telemetry a bounded chance to finish.
     telemetry::flush_pending(std::time::Duration::from_millis(750));
@@ -528,6 +551,17 @@ fn main() -> std::process::ExitCode {
 
 fn exit_code(code: i32) -> std::process::ExitCode {
     std::process::ExitCode::from(code as u8)
+}
+
+/// Reports a command that panics with the exit code Rust then uses.
+struct ReportPanic;
+
+impl Drop for ReportPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            telemetry::finish_cli_run(101);
+        }
+    }
 }
 
 fn dispatch() -> i32 {
@@ -541,14 +575,17 @@ fn dispatch() -> i32 {
         return 0;
     }
     broken_pipe::install_for_finite_command_from_argv();
-    maybe_wrap_finite_command();
+    let observed = maybe_wrap_finite_command();
 
     // Finite commands run on the main thread and never reach
     // `run_long_lived`, so `list-tools` / `describe` / `call` exit cleanly
     // without starting the overlay or NSApplication. They create their own
     // tokio runtimes, so none of this runs inside one.
     let command = cli::parse_command();
-    if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
+    if !observed
+        && !telemetry::is_wrapped_cli_child()
+        && !matches!(&command, cli::Command::Telemetry(_))
+    {
         telemetry::spawn_first_run_registration_worker();
     }
     match command {

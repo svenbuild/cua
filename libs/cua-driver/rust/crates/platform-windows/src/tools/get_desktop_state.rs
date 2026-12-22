@@ -75,20 +75,16 @@ impl Tool for GetDesktopStateTool {
         let res = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(Option<String>, Option<String>, u32, u32, Vec<u8>, (u32, u32), cursor_overlay::capture_exclusion::AgentOverlayCapture)> {
                 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+                use cua_driver_core::image_utils::{CapturedImage, ScreenshotEncoding};
                 // The agent reads this image, so the Driver's own cursor and
                 // session pill must not sit over the controls it is reading.
-                let (png, overlay_capture) =
-                    crate::capture::screenshot_display_bytes_excluding_overlay()?;
-                let full = crate::capture::png_dimensions_pub(&png)?;
+                let (frame, overlay_capture) =
+                    crate::capture::screenshot_display_frame_excluding_overlay()?;
+                let full = (frame.width, frame.height);
                 // Opt-in cap; later desktop-scope pixels from the capped
                 // image are mapped back at dispatch and by its capture_id.
-                let png = match max_image_dimension {
-                    Some(cap) if full.0.max(full.1) > cap => {
-                        crate::capture::resize_png_if_needed(&png, cap)?
-                    }
-                    _ => png,
-                };
-                let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                let (png, w, h) = CapturedImage::Rgba(frame)
+                    .encode(max_image_dimension.unwrap_or(0), ScreenshotEncoding::Png)?;
                 if let Some(ref path) = out_file {
                     std::fs::write(path, &png)?;
                     Ok((None, Some(path.clone()), w, h, png, full, overlay_capture))
