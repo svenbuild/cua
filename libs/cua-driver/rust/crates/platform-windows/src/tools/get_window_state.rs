@@ -390,15 +390,11 @@ impl Tool for GetWindowStateTool {
             window.width,
             window.height,
         ));
-        let app_name = tokio::task::spawn_blocking(move || {
-            crate::win32::list_processes()
-                .into_iter()
-                .find(|p| p.pid == pid)
-                .map(|p| p.name)
-        })
-        .await
-        .ok()
-        .flatten();
+        let app_name =
+            tokio::task::spawn_blocking(move || crate::win32::process_names([pid]).remove(&pid))
+                .await
+                .ok()
+                .flatten();
         use cua_driver_core::tool_args::ArgsExt;
         // The canonical per-call value overrides all configured limits,
         // including `0` for native resolution. The legacy field retains its

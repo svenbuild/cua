@@ -58,10 +58,9 @@ impl Tool for ListWindowsTool {
         let on_screen_only = args.bool_or("on_screen_only", false);
         let (mut windows, pid_to_name) = tokio::task::spawn_blocking(move || {
             let wins = crate::win32::list_windows(filter_pid);
-            let procs = crate::win32::list_processes();
-            let map: std::collections::HashMap<u32, String> =
-                procs.into_iter().map(|p| (p.pid, p.name)).collect();
-            (wins, map)
+            let pids: std::collections::HashSet<u32> = wins.iter().map(|w| w.pid).collect();
+            let names = crate::win32::process_names(pids);
+            (wins, names)
         })
         .await
         .unwrap_or_default();
@@ -87,7 +86,9 @@ impl Tool for ListWindowsTool {
                     let _ = GetWindowThreadProcessId(fg, Some(&mut p));
                     p
                 };
-                let fg_name = pid_to_name.get(&fg_pid).map(|s| s.as_str()).unwrap_or("?");
+                let fg_name = crate::win32::process_names([fg_pid])
+                    .remove(&fg_pid)
+                    .unwrap_or_else(|| "?".to_owned());
                 Some(format!(
                     "⚠️ No windows found for pid {fp}. The pid may be wrong or the app may not \
                      have created a window yet. The current frontmost app appears to be \
