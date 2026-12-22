@@ -148,7 +148,7 @@ def percentile(values, share):
 # The field `type_text` types into, emptied before every call.
 TYPED = ("type_text", "text", 2)
 SESSION_ONLY = {"click_pixel": "x11", "click_foreground": "hyprland", "press_key": "hyprland",
-                "type_foreground": "hyprland"}
+                "type_foreground": "hyprland", "type_long": "hyprland"}
 
 
 def cases(window):
@@ -197,6 +197,8 @@ def cases(window):
             key="Tab", delivery_mode="foreground"), **tree),
         "type_foreground": act("type_text", lambda s: dict(
             text="alpha", delivery_mode="foreground"), **tree),
+        "type_long": act("type_text", lambda s: dict(
+            text="alpha bravo " * 25, delivery_mode="foreground"), **tree),
         "type_text": act("type_text", lambda s: dict(token(s, TYPED[1], TYPED[2]), text="alpha"),
                          **tree),
         "set_value": act("set_value", lambda s: dict(token(s, "text", 1), value="bravo"), **tree),

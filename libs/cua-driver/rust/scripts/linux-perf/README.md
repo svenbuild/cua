@@ -40,7 +40,7 @@ pixels. `--dump DIR` writes the first answers that differ, else the last ones.
 | `tree_blind` | the same for an application without accessibility, once the driver knows it: after two reads at least 5 s apart. One read a minute still makes all tries |
 | `shot`, `tree_shot` | screenshot only, tree and screenshot |
 | `desktop` | `get_desktop_state` |
-| `click_token`, `click_pixel`, `click_foreground`, `invoke_menu`, `press_key`, `type_foreground`, `type_text`, `set_value` | one action after a fresh read, only the action is timed |
+| `click_token`, `click_pixel`, `click_foreground`, `invoke_menu`, `press_key`, `type_foreground`, `type_long` (300 characters), `type_text`, `set_value` | one action after a fresh read, only the action is timed |
 | `list_windows`, `list_apps` | the listings |
 
 The nested Hyprland has no mouse, so its window first learns of a pointer from the click
