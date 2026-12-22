@@ -600,6 +600,14 @@ fn promote_text_content(
     (value, name)
 }
 
+/// Whether [`promote_text_content`] uses the Text content of such a node at
+/// all: as its value, or as its missing name.
+fn text_content_is_used(role_lower: &str, has_editable: bool, has_value: bool, name: &str) -> bool {
+    let text_is_value =
+        (has_editable || is_terminal_role(role_lower)) && !is_password_role(role_lower);
+    !has_value && (text_is_value || name.trim().is_empty())
+}
+
 /// The display name of a terminal once the walk knows whether it is indexed.
 /// An indexed terminal shows its buffer as `value`. One that is not indexed
 /// renders as a display-only row, which shows only its name, so an unnamed
@@ -618,10 +626,39 @@ fn terminal_display_name(
 
 #[cfg(test)]
 mod promote_text_content_tests {
-    use super::{promote_text_content, terminal_display_name};
+    use super::{promote_text_content, terminal_display_name, text_content_is_used};
 
     fn promote(role: &str, editable: bool, name: &str, text: &str) -> (Option<String>, String) {
         promote_text_content(role, editable, false, None, text.into(), name.into())
+    }
+
+    #[test]
+    fn text_that_is_not_read_would_have_changed_nothing() {
+        let mut unread = 0;
+        for role in [
+            "label",
+            "text",
+            "entry",
+            "password text",
+            "terminal",
+            "link",
+        ] {
+            for flags in 0..8 {
+                let (editable, value, named) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                let name = if named { "Name" } else { " " };
+                if text_content_is_used(role, editable, value, name) {
+                    continue;
+                }
+                unread += 1;
+                let read = |text: &str| {
+                    let number = value.then(|| "5.0".to_owned());
+                    let name = name.to_owned();
+                    promote_text_content(role, editable, value, number, text.into(), name)
+                };
+                assert_eq!(read("typed"), read(""), "{role} {flags:03b}");
+            }
+        }
+        assert_eq!(unread, 30);
     }
 
     #[test]
@@ -9185,8 +9222,8 @@ async fn element_and_display_bounds(
     .map(|(idx, node)| async move {
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
-        // origin path.
-        if coord == CoordType::Window && !node.in_web_doc {
+        // origin path. An attested origin beats any Screen answer.
+        if coord == CoordType::Window && !node.in_web_doc && !origin_attested {
             if let Some(raw) = component_extents(calls, &node.acc, CoordType::Screen).await {
                 if screen_answer_overrides_window(raw, display, origin_attested) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));

@@ -24,8 +24,8 @@ use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type};
 use super::calls::Calls;
 use super::{
     accessible_for, call, dbg_enabled, deadline_passed, format_value, is_control_role,
-    is_terminal_role, is_tooltip_role, promote_text_content, text_read_range, RawObjectRef,
-    CALL_TIMEOUT,
+    is_terminal_role, is_tooltip_role, promote_text_content, remaining_budget,
+    text_content_is_used, text_read_range, RawObjectRef, CALL_TIMEOUT,
 };
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
@@ -115,6 +115,11 @@ impl<'a> ReadAhead<'a> {
     /// How many of the next nodes are worth starting now, when the walk still
     /// takes at most `budget` elements.
     pub fn room(&self, budget: usize) -> usize {
+        // Leave nothing queued in the application for the caller, who may
+        // have kept the rest of its time for a write.
+        if remaining_budget() < SLOW_READ {
+            return 0;
+        }
         let unused = self.running.len() + self.finished.len();
         self.window
             .saturating_sub(self.running.len())
@@ -412,10 +417,13 @@ async fn read_node<'a>(
         let value: f64 = node.property(VALUE, "CurrentValue").await?.ok()?;
         Some(format_value(value))
     };
+    let name = name.and_then(|name| name.ok()).unwrap_or_default();
     // Text content is where editable/entry text (the typed string) lives;
     // `name` is usually empty for such widgets.
     let text = async {
-        if !ifaces.contains(Interface::Text) {
+        if !ifaces.contains(Interface::Text)
+            || !text_content_is_used(&role_lower, has_editable, has_value, &name)
+        {
             return None;
         }
         let count: i32 = node.property(TEXT, "CharacterCount").await?.ok()?;
@@ -455,7 +463,7 @@ async fn read_node<'a>(
         has_value,
         value,
         text.unwrap_or_default(),
-        name.and_then(|name| name.ok()).unwrap_or_default(),
+        name,
     );
     // An unnamed value/editable control: its `LABELLED_BY` relation names
     // it (GTK grids, Qt forms with buddies). One relation read plus one

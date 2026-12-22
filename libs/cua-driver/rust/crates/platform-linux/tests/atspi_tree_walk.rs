@@ -690,6 +690,7 @@ fn a_walk_returns_the_tree_in_order_and_asks_only_what_it_may() {
         assert!(!app.asked(member).contains(&"caption".to_owned()));
     }
     assert_eq!(app.asked("GetAttributeValue"), ["page"]);
+    assert_eq!(app.asked("GetText"), ["note"]);
 
     // A budget ends the tree at the same element, and the walk reads only a
     // few nodes past it.
