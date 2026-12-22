@@ -92,6 +92,7 @@ fn terminate_for_broken_pipe() -> ! {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         libc::raise(libc::SIGPIPE);
     }
+    crate::telemetry::finish_cli_run(BROKEN_PIPE_EXIT_CODE);
     std::process::exit(BROKEN_PIPE_EXIT_CODE)
 }
 

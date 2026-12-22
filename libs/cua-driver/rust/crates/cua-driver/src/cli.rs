@@ -16,7 +16,14 @@
 //! Cursor-overlay flags (--cursor-theme, --no-overlay, etc.) are consumed by
 //! `CursorConfig::from_args()` and are ignored here.
 
-use std::process;
+/// `exit` for this module: it first reports a command that runs in this
+/// process instead of under the telemetry wrapper.
+mod process {
+    pub fn exit(code: i32) -> ! {
+        crate::telemetry::finish_cli_run(code);
+        std::process::exit(code)
+    }
+}
 
 /// Which CLI command was requested.
 pub enum Command {
@@ -2939,6 +2946,7 @@ fn require_compatible_daemon(socket_path: &str) {
         eprintln!("Cua Driver daemon on {socket_path} is incompatible: {error}");
         process::exit(1);
     }
+    crate::telemetry::cli_run_uses_daemon(socket_path);
 }
 
 #[cfg(all(test, unix))]

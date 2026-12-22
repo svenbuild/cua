@@ -30,6 +30,10 @@ const POSTHOG_API_KEY: &str = "phc_eSkLnbLxsnYFaXksif1ksbrNzYlJShr35miFLDppF14";
 const POSTHOG_TIMEOUT_SECS: u64 = 3;
 const LIFECYCLE_RETRY_BACKOFF_SECS: u64 = 15 * 60;
 const TOOL_TELEMETRY_LIMIT_PER_HOUR: usize = 1_000;
+/// Private daemon method that takes a CLI completion event for delivery.
+pub(crate) const RELAY_CLI_COMPLETED: &str = "cli_completed";
+/// Longest a finished command waits for the daemon to take that event.
+const RELAY_TIMEOUT: Duration = Duration::from_secs(1);
 const TOOL_TELEMETRY_WINDOW: Duration = Duration::from_secs(60 * 60);
 
 const HOME_SUBDIRECTORY: &str = ".cua-driver";
@@ -1418,12 +1422,40 @@ pub(crate) fn spawn_first_run_registration_worker() {
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let _ = std::process::Command::new(executable)
-        .env(ENV_LIFECYCLE_WORKER, "1")
+    spawn_detached(std::process::Command::new(executable).env(ENV_LIFECYCLE_WORKER, "1"));
+}
+
+/// Start a hidden delivery worker that may outlive this process.
+fn spawn_detached(worker: &mut std::process::Command) {
+    #[cfg(windows)]
+    keep_std_handles_private();
+    let _ = worker
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+/// Windows passes every inheritable handle to a new process, whatever its own
+/// standard streams are. A worker that holds this command's output pipe keeps
+/// the reader waiting until the delivery ends. Children started with
+/// inherited streams get their own duplicates, so they are not affected.
+#[cfg(windows)]
+fn keep_std_handles_private() {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{
+        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+    };
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: changes a flag of this process's own handle. A missing or
+        // closed one makes the call fail, which leaves nothing to inherit.
+        let _ =
+            unsafe { SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
+    }
 }
 
 pub fn capture_install() {
@@ -1650,10 +1682,7 @@ fn spawn_update_event_worker(
     let mut worker = std::process::Command::new(executable);
     worker
         .env(ENV_UPDATE_EVENT_WORKER, "1")
-        .env(ENV_UPDATE_EVENT_NAME, event_name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .env(ENV_UPDATE_EVENT_NAME, event_name);
     if let Some(source) = source {
         worker.env(ENV_UPDATE_SOURCE, source);
     }
@@ -1678,7 +1707,7 @@ fn spawn_update_event_worker(
     if let Some(elapsed) = elapsed {
         worker.env(ENV_UPDATE_DURATION_MS, elapsed.as_millis().to_string());
     }
-    let _ = worker.spawn();
+    spawn_detached(&mut worker);
 }
 
 /// Run the hidden update-event delivery worker before CLI parsing. Every
@@ -1789,6 +1818,35 @@ pub(crate) fn capture_cli_completed(
     if !is_enabled() {
         return;
     }
+    let Some(payload) = cli_completed_payload(
+        command,
+        tool_name,
+        computer_action,
+        operation,
+        client_kind,
+        exit_code,
+        elapsed,
+    ) else {
+        return;
+    };
+    if let Err(error) =
+        post_to_posthog_with_timeout(&payload, Duration::from_secs(POSTHOG_TIMEOUT_SECS))
+    {
+        debug_log(format_args!("{} failed: {error}", event::CLI_COMPLETED));
+    }
+}
+
+/// The completion event of a finite command, or `None` without an
+/// installation identity.
+fn cli_completed_payload(
+    command: &'static str,
+    tool_name: Option<&str>,
+    computer_action: bool,
+    operation: &str,
+    client_kind: &str,
+    exit_code: i32,
+    elapsed: Duration,
+) -> Option<Value> {
     let command = match command {
         "list_tools" => "list_tools",
         "describe" => "describe",
@@ -1826,10 +1884,8 @@ pub(crate) fn capture_cli_completed(
         64 => "invalid_input",
         _ => "other",
     };
-    let Some(identity) = get_or_create_install_id() else {
-        return;
-    };
-    let payload = build_payload(
+    let identity = get_or_create_install_id()?;
+    Some(build_payload(
         event::CLI_COMPLETED,
         &bounded_properties(&[
             ("command", Value::String(command.into())),
@@ -1849,12 +1905,7 @@ pub(crate) fn capture_cli_completed(
         ]),
         &identity,
         Transport::Cli,
-    );
-    if let Err(error) =
-        post_to_posthog_with_timeout(&payload, Duration::from_secs(POSTHOG_TIMEOUT_SECS))
-    {
-        debug_log(format_args!("{} failed: {error}", event::CLI_COMPLETED));
-    }
+    ))
 }
 
 pub(crate) fn is_wrapped_cli_child() -> bool {
@@ -1938,11 +1989,163 @@ pub(crate) fn spawn_cli_completion_worker(
     if let Some(tool_name) = tool_name {
         worker.env(ENV_CLI_COMPLETION_TOOL, fixed_tool_name(tool_name));
     }
-    let _ = worker
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    spawn_detached(&mut worker);
+}
+
+/// A finite command that this process runs itself, without the wrapper
+/// process that otherwise observes its exit.
+struct CliRun {
+    command: &'static str,
+    tool_name: Option<String>,
+    computer_action: bool,
+    operation: &'static str,
+    client_kind: &'static str,
+    started_at: Instant,
+    /// The daemon that ran the command, once it proved compatible.
+    daemon: Option<String>,
+}
+
+static CLI_RUN: Mutex<Option<CliRun>> = Mutex::new(None);
+
+fn cli_run() -> std::sync::MutexGuard<'static, Option<CliRun>> {
+    CLI_RUN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Observe this process's own command until [`finish_cli_run`].
+pub(crate) fn begin_cli_run(
+    command: &'static str,
+    tool_name: Option<String>,
+    computer_action: bool,
+    operation: &'static str,
+    client_kind: &'static str,
+) {
+    *cli_run() = Some(CliRun {
+        command,
+        tool_name,
+        computer_action,
+        operation,
+        client_kind,
+        started_at: Instant::now(),
+        daemon: None,
+    });
+}
+
+/// Name the daemon that can deliver the completion of this command.
+pub(crate) fn cli_run_uses_daemon(socket_path: &str) {
+    if let Some(run) = cli_run().as_mut() {
+        run.daemon = Some(socket_path.to_owned());
+    }
+}
+
+/// Report the command begun with [`begin_cli_run`], once, as its process
+/// ends. The daemon that served it delivers the event, which spares starting
+/// a worker process. Without one, or when it declines, the worker does.
+pub(crate) fn finish_cli_run(exit_code: i32) {
+    let Some(run) = cli_run().take() else {
+        return;
+    };
+    if !is_enabled() {
+        return;
+    }
+    let elapsed = run.started_at.elapsed();
+    let daemon = run
+        .daemon
+        .filter(|socket_path| crate::serve::is_daemon_listening(socket_path));
+    let relayed = daemon.is_some_and(|socket_path| {
+        cli_completed_payload(
+            run.command,
+            run.tool_name.as_deref(),
+            run.computer_action,
+            run.operation,
+            run.client_kind,
+            exit_code,
+            elapsed,
+        )
+        .is_some_and(|payload| relay_through_daemon(&socket_path, payload))
+    });
+    if !relayed {
+        spawn_cli_completion_worker(
+            run.command,
+            run.tool_name.as_deref(),
+            run.computer_action,
+            run.operation,
+            run.client_kind,
+            exit_code,
+            elapsed,
+        );
+    }
+}
+
+/// The settings that decide how this process reaches the network.
+fn proxy_settings() -> Vec<Option<String>> {
+    ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"]
+        .into_iter()
+        .flat_map(|name| [name.to_owned(), name.to_lowercase()])
+        .map(|name| crate::env_vars::var(&name))
+        .collect()
+}
+
+/// False when the daemon declines or cannot be reached. A connection without
+/// an answer counts as taken: the daemon may have queued the event, and a
+/// second delivery would count the command twice.
+fn relay_through_daemon(socket_path: &str, payload: Value) -> bool {
+    let request = cua_driver_core::daemon::DaemonRequest {
+        method: RELAY_CLI_COMPLETED.into(),
+        name: None,
+        args: Some(serde_json::json!({"event": payload, "proxy": proxy_settings()})),
+        session_id: None,
+        observation_origin: None,
+        client_kind: None,
+    };
+    match cua_driver_core::daemon::send_request_within(socket_path, &request, RELAY_TIMEOUT) {
+        Ok(response) => response.ok,
+        Err(error) => !error.is::<cua_driver_core::daemon::NotConnected>(),
+    }
+}
+
+/// Daemon side of [`RELAY_CLI_COMPLETED`]: queue a CLI process's completion
+/// event for delivery. False when this daemon would not deliver it as the
+/// CLI's own worker does: telemetry is off here, the network settings differ,
+/// or enough events wait already. False too for anything but the fields of
+/// this installation's own completion event.
+pub(crate) fn relay_cli_completed(mut args: Value) -> bool {
+    const MAX_WAITING: usize = 8;
+    if !is_enabled() {
+        return false;
+    }
+    let Some(own) = cli_completed_payload("other", None, false, "", "", 0, Duration::ZERO) else {
+        return false;
+    };
+    let same_fields = |one: &Value, other: &Value| match (one.as_object(), other.as_object()) {
+        (Some(one), Some(other)) => one.keys().eq(other.keys()),
+        _ => false,
+    };
+    let payload = args["event"].take();
+    let is_completion = same_fields(&payload, &own)
+        && same_fields(&payload["properties"], &own["properties"])
+        && ["api_key", "event", "distinct_id"]
+            .iter()
+            .all(|field| payload[field] == own[field])
+        && payload["properties"].as_object().is_some_and(|properties| {
+            // Closed vocabularies, versions and identifiers, all short.
+            properties.values().all(|value| {
+                value
+                    .as_str()
+                    .map_or(!value.is_object() && !value.is_array(), |text| {
+                        text.len() <= 80
+                    })
+            })
+        });
+    if !is_completion
+        || args["proxy"] != serde_json::json!(proxy_settings())
+        || PENDING_SENDS.load(Ordering::SeqCst) >= MAX_WAITING
+    {
+        return false;
+    }
+    spawn_payload(event::CLI_COMPLETED, payload);
+    true
 }
 
 fn fixed_cli_command(command: &str) -> &'static str {
@@ -2602,9 +2805,24 @@ fn os_version() -> String {
         .arg("-productVersion")
         .output();
     #[cfg(target_os = "windows")]
-    let command = std::process::Command::new("cmd")
-        .args(["/c", "ver"])
-        .output();
+    {
+        use windows::Wdk::System::SystemServices::RtlGetVersion;
+        use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: fills the structure, whose size it is told. Unlike
+        // `GetVersionEx` it names the running version to every program.
+        if unsafe { RtlGetVersion(&mut version) }.is_ok() {
+            format!(
+                "{}.{}.{}",
+                version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber
+            )
+        } else {
+            "unknown".into()
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/etc/os-release")
@@ -2617,7 +2835,7 @@ fn os_version() -> String {
             .map(|value| value.trim_matches('"').to_owned())
             .unwrap_or_else(|| "unknown".into())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     command
         .ok()
         .filter(|output| output.status.success())
@@ -2666,6 +2884,7 @@ mod tests {
     use std::time::Instant;
 
     use crate::env_vars::Overrides;
+    use serde_json::json;
 
     // Telemetry tests share process-wide statics (pending sends, session
     // aggregates), so they still run one at a time. Environment changes are
@@ -3647,6 +3866,88 @@ mod tests {
                 .any(|entry| entry.file_name().to_string_lossy().contains("session"));
             assert!(!on_disk);
         });
+    }
+
+    /// The daemon delivers the event the worker would have built: the worker
+    /// gets each field already reduced to its fixed vocabulary.
+    #[test]
+    fn a_relayed_cli_completion_is_the_event_the_worker_sends() {
+        let _guard = env_lock();
+        with_isolated_home(|_| {
+            for (tool, exit_code) in [("click", 0), ("my private tool", 1), ("", 2)] {
+                let build = |tool: &str| {
+                    cli_completed_payload(
+                        "call",
+                        Some(tool),
+                        tool == "click",
+                        "other",
+                        "none",
+                        exit_code,
+                        Duration::from_millis(40),
+                    )
+                    .expect("installation identity")
+                };
+                let relayed = build(tool);
+                assert_eq!(relayed, build(&fixed_tool_name(tool)));
+                assert!(!relayed.to_string().contains("my private tool"));
+                let request = json!({"event": relayed, "proxy": proxy_settings()});
+                assert!(relay_cli_completed(request));
+            }
+        });
+    }
+
+    #[test]
+    fn the_daemon_relays_only_what_it_delivers_like_the_worker() {
+        let _guard = env_lock();
+        with_isolated_home(|_| {
+            let elapsed = Duration::from_millis(40);
+            let event =
+                cli_completed_payload("call", Some("click"), true, "other", "none", 0, elapsed)
+                    .expect("installation identity");
+            let completion = json!({"event": event, "proxy": proxy_settings()});
+            assert!(relay_cli_completed(completion.clone()));
+            for (field, value) in [
+                ("/event/event", json!(event::SERVE_START_LEGACY)),
+                ("/event/api_key", json!("another")),
+                ("/event/distinct_id", json!("another")),
+                ("/event/properties/tool_name", json!("x".repeat(81))),
+                ("/event/properties", json!({"tool_name": "click"})),
+                ("/event", Value::Null),
+            ] {
+                let mut other = completion.clone();
+                *other.pointer_mut(field).unwrap() = value;
+                assert!(!relay_cli_completed(other), "{field}");
+            }
+            for object in ["/event", "/event/properties"] {
+                let mut other = completion.clone();
+                other.pointer_mut(object).unwrap()["extra"] = json!(1);
+                assert!(!relay_cli_completed(other), "{object}");
+            }
+            assert!(!relay_cli_completed(Value::Null));
+            let mut env = Overrides::new();
+            env.set("HTTPS_PROXY", "http://daemon.example:8080");
+            assert!(
+                !relay_cli_completed(completion.clone()),
+                "the CLI reaches the network another way"
+            );
+            drop(env);
+            let mut env = Overrides::new();
+            env.set(ENV_TELEMETRY_ENABLED, "0");
+            assert!(!relay_cli_completed(completion));
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_version_is_the_one_ver_prints() {
+        let printed = Command::new("cmd").args(["/c", "ver"]).output().unwrap();
+        let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
+        assert!(
+            printed.contains(&os_version()),
+            "{printed} {}",
+            os_version()
+        );
+        assert_eq!(os_major(), "10");
     }
 
     #[test]

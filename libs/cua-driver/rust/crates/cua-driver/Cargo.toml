@@ -82,8 +82,10 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 platform-windows = { path = "../platform-windows" }
 windows = { version = "0.61", features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 
