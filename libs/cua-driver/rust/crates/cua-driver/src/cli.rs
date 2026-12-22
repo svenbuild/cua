@@ -2941,6 +2941,26 @@ fn ensure_compatible_daemon(socket_path: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Whether a daemon serves `socket_path`. Between two connections a Windows
+/// daemon has no free pipe instance for a moment, which is not "not running".
+fn daemon_is_running(socket_path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !crate::serve::is_daemon_listening(socket_path) {
+            if !cua_driver_core::daemon::named_pipe_exists(socket_path)
+                || std::time::Instant::now() >= give_up
+            {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    crate::serve::is_daemon_listening(socket_path)
+}
+
 fn require_compatible_daemon(socket_path: &str) {
     if let Err(error) = ensure_compatible_daemon(socket_path) {
         eprintln!("Cua Driver daemon on {socket_path} is incompatible: {error}");
@@ -3147,7 +3167,7 @@ pub fn run_call(
     // route directly to that path and skip the platform default. Used by
     // integration tests to drive a tempfile-socketed daemon.
     let socket_path = socket_override.unwrap_or_else(crate::serve::default_socket_path);
-    if !crate::serve::is_daemon_listening(&socket_path) {
+    if !daemon_is_running(&socket_path) {
         eprintln!(
             "Cua Driver daemon is not running on {socket_path}. \
              `call` does not start it automatically.\n{}",
@@ -6306,7 +6326,7 @@ pub fn run_config_cmd(
         .map(str::to_owned)
         .unwrap_or_else(crate::serve::default_socket_path);
 
-    if !crate::serve::is_daemon_listening(&socket_path) {
+    if !daemon_is_running(&socket_path) {
         eprintln!(
             "Cua Driver daemon is not running on {socket_path}.\n{}",
             daemon_start_hint(&socket_path)

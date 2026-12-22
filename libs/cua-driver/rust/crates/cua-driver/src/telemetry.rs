@@ -2078,13 +2078,19 @@ pub(crate) fn finish_cli_run(exit_code: i32) {
     }
 }
 
-/// The settings that decide how this process reaches the network.
-fn proxy_settings() -> Vec<Option<String>> {
-    ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"]
+/// A digest of the settings that decide how this process reaches the network.
+/// They can hold a password, and to compare them needs no more.
+fn proxy_settings() -> String {
+    use sha2::{Digest, Sha256};
+    let settings: Vec<Option<String>> = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"]
         .into_iter()
         .flat_map(|name| [name.to_owned(), name.to_lowercase()])
         .map(|name| crate::env_vars::var(&name))
-        .collect()
+        .collect();
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::json!(settings).to_string())
+    )
 }
 
 /// False when the daemon declines or cannot be reached. A connection without
@@ -2122,7 +2128,9 @@ pub(crate) fn relay_cli_completed(mut args: Value) -> bool {
         (Some(one), Some(other)) => one.keys().eq(other.keys()),
         _ => false,
     };
-    let payload = args["event"].take();
+    let Some(payload) = args.get_mut("event").map(Value::take) else {
+        return false;
+    };
     let is_completion = same_fields(&payload, &own)
         && same_fields(&payload["properties"], &own["properties"])
         && ["api_key", "event", "distinct_id"]
@@ -3923,9 +3931,12 @@ mod tests {
                 other.pointer_mut(object).unwrap()["extra"] = json!(1);
                 assert!(!relay_cli_completed(other), "{object}");
             }
-            assert!(!relay_cli_completed(Value::Null));
+            for args in [Value::Null, json!([]), json!("x"), json!(1), json!(true)] {
+                assert!(!relay_cli_completed(args.clone()), "{args}");
+            }
             let mut env = Overrides::new();
-            env.set("HTTPS_PROXY", "http://daemon.example:8080");
+            env.set("HTTPS_PROXY", "http://user:secret@daemon.example:8080");
+            assert!(!proxy_settings().contains("secret"));
             assert!(
                 !relay_cli_completed(completion.clone()),
                 "the CLI reaches the network another way"
