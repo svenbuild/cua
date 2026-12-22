@@ -58,8 +58,8 @@ impl Tool for ListAppsTool {
         // Strategy:
         // 1. Enumerate top-level visible windows → derive the set of running pids
         //    that have a user-facing surface.
-        // 2. Look up those pids' executable names (used to merge against
-        //    Start-Menu / UWP launch_paths).
+        // 2. Enumerate the process table to map pid → executable name and full
+        //    path (used to merge against Start-Menu / UWP launch_paths).
         // 3. Enumerate installed apps from Start-Menu shortcuts + WinRT
         //    PackageManager. Each installed entry has a launch_path.
         // 4. Merge: a running packaged pid whose OS-attested package identity
@@ -95,8 +95,10 @@ impl Tool for ListAppsTool {
             tracing::debug!(target: "list_apps", "step 2 fg-window: pid={} ({}ms)", foreground_pid, t1.elapsed().as_millis());
 
             let t2 = std::time::Instant::now();
-            let pid_to_name = crate::win32::process_names(running_pids.iter().copied());
-            tracing::debug!(target: "list_apps", "step 3 process_names: {} procs ({}ms)", pid_to_name.len(), t2.elapsed().as_millis());
+            let procs = crate::win32::list_processes();
+            tracing::debug!(target: "list_apps", "step 3 list_processes: {} procs ({}ms)", procs.len(), t2.elapsed().as_millis());
+            let pid_to_name: std::collections::HashMap<u32, String> =
+                procs.iter().map(|p| (p.pid, p.name.clone())).collect();
 
             let t3 = std::time::Instant::now();
             let installed = crate::win32::list_installed_apps();
