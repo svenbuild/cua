@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use atspi::{State, StateSet};
+use platform_linux::atspi::native::invoke_menu_path;
 use platform_linux::atspi::{walk_tree_bounded_within, AtspiTreeResult};
 use zbus::fdo;
 use zbus::zvariant::OwnedObjectPath;
@@ -247,6 +248,10 @@ impl Action {
         self.1.answer("NActions", &self.0.id).await;
         self.0.actions.len() as i32
     }
+    async fn do_action(&self, _index: i32) -> bool {
+        self.1.answer("DoAction", &self.0.id).await;
+        self.0.id != "open"
+    }
     /// An action named "" raises: its index must survive.
     async fn get_name(&self, index: i32) -> fdo::Result<String> {
         self.1.answer("GetName", &self.0.id).await;
@@ -360,6 +365,7 @@ fn nodes() -> Vec<Node> {
         },
         Node {
             states: vec![State::Visible, State::Enabled],
+            actions: vec!["click"],
             ..node("open", "menu item", "Open", &[])
         },
         Node {
@@ -781,8 +787,19 @@ fn a_walk_returns_the_tree_in_order_and_asks_only_what_it_may() {
     let _ = young.kill();
     let _ = young.wait();
 
+    a_declined_menu_item_is_not_sent_again(&app);
     walks_at_the_same_time_do_not_hold_each_other_up(&app);
     a_tree_that_comes_later_is_seen(&app, begin);
+}
+
+/// The item may have run although it declined. It is asked once with its menu
+/// closed and once more after the menu was opened.
+fn a_declined_menu_item_is_not_sent_again(app: &App) {
+    app.log.lock().unwrap().clear();
+    let path = ["File".to_owned(), "Open".to_owned()];
+    let error = invoke_menu_path(std::process::id(), &path).unwrap_err();
+    assert!(error.to_string().contains("rejected"), "{error:#}");
+    assert_eq!(app.asked("DoAction"), ["open", "file", "open"]);
 }
 
 /// The walks share one connection. A look into a closed menu is awaited while

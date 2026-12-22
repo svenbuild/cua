@@ -33,8 +33,8 @@ pub(crate) mod hit_test;
 /// Per-call D-Bus timeout: a single unresponsive accessible (common in large,
 /// lazily-built trees like Chromium's) must not stall the whole walk.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long a menu that was just opened may take to show its items and to
-/// accept their actions, and the pause between two looks.
+/// How long a menu that was just opened may take to show and enable its
+/// items, and the pause between two looks.
 const MENU_FILLS_WITHIN: Duration = Duration::from_millis(500);
 const MENU_LOOKS_AGAIN: Duration = Duration::from_millis(40);
 /// Time WebKitGTK gets to rebuild its accessibility objects after a focus
@@ -4834,8 +4834,9 @@ pub fn invoke_menu_path_in(
                         .await?
                         .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
                 // An application may fill the menu that was just opened, or
-                // take actions on it, only after a while. Nothing ran as long
-                // as the item is missing or declines, so look again.
+                // enable its items, only after a while, so look again. An
+                // action that was sent is never sent again: the item may have
+                // run although it declined.
                 let filling = depth > 0 && opened.elapsed() < MENU_FILLS_WITHIN;
                 let Some(index) = resolve_menu_segment(
                     &collected.visited,
@@ -4858,18 +4859,9 @@ pub fn invoke_menu_path_in(
                 }
                 if depth + 1 == path.len() {
                     let (action, chosen) = menu_node_action(target, depth).await?;
-                    let answer = do_action(&action, chosen).await?;
-                    if answer == Some(false) && filling {
-                        tokio::time::sleep(MENU_LOOKS_AGAIN).await;
-                        continue;
-                    }
-                    return menu_command_result(answer, depth);
+                    return menu_command_result(do_action(&action, chosen).await?, depth);
                 }
                 if !fire_menu_node(target, depth).await? {
-                    if filling {
-                        tokio::time::sleep(MENU_LOOKS_AGAIN).await;
-                        continue;
-                    }
                     anyhow::bail!("menu path segment {depth} rejected its native action");
                 }
                 opened = tokio::time::Instant::now();
