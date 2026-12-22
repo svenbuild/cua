@@ -1320,6 +1320,8 @@ mod tests {
 
     impl TestPage {
         fn new(rows: usize) -> Self {
+            /// Node id, bounds, and one index into `strings` per style.
+            type LayoutBox = (i64, [f64; 4], [usize; 9]);
             const DEPTH: usize = 12;
             let mut state = 0x1357_9bdf_u32;
             let mut random = move |below: u32| {
@@ -1331,7 +1333,7 @@ mod tests {
             let strings = [
                 "block", "visible", "1", "auto", "static", "absolute", "fixed", "none", "hidden",
             ];
-            let mut layout: Vec<(i64, [f64; 4], [usize; 9])> = Vec::new();
+            let mut layout: Vec<LayoutBox> = Vec::new();
             let mut ax: Vec<Value> = Vec::new();
             let plain = [0, 1, 2, 3, 3, 4, 3, 1, 1];
             let mut next = 0;
@@ -1397,9 +1399,8 @@ mod tests {
             for id in chain.iter().rev() {
                 root = vec![element(*id, "DIV", root)];
             }
-            let pick = |part: fn(&(i64, [f64; 4], [usize; 9])) -> Value| -> Vec<Value> {
-                layout.iter().map(part).collect()
-            };
+            let pick =
+                |part: fn(&LayoutBox) -> Value| -> Vec<Value> { layout.iter().map(part).collect() };
             Self {
                 dom: json!({"nodeType": 9, "nodeName": "#document", "children": root}),
                 snapshot: json!({

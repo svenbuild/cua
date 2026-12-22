@@ -132,22 +132,23 @@ pub(crate) fn resize<const C: usize>(
         .min(MAX_THREADS)
         .min(rows.len().div_ceil(MIN_ROWS_PER_THREAD));
     let share = rows.len().div_ceil(threads);
-    let parts = rows.chunks(share).zip(out.chunks_mut(share * out_stride));
-    let parts = Mutex::new(parts);
-    let work = || loop {
-        let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
-        let Some((rows, out)) = part else { break };
-        resample::<C>(pixels, stride, &columns, rows, out);
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            // This thread also works, so a thread that does not start only
-            // costs time.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
-        }
-        work();
-    });
-    drop(parts);
+    {
+        let parts = rows.chunks(share).zip(out.chunks_mut(share * out_stride));
+        let parts = Mutex::new(parts);
+        let work = || loop {
+            let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((rows, out)) = part else { break };
+            resample::<C>(pixels, stride, &columns, rows, out);
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                // This thread also works, so a thread that does not start only
+                // costs time.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            }
+            work();
+        });
+    }
     out
 }
 
