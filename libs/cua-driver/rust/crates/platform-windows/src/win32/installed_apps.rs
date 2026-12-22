@@ -17,13 +17,15 @@
 //!    when the package manifest does not surface a specific
 //!    Application.Id.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cua_driver_core::single_flight::SingleFlight;
 use windows::core::{Interface, PCWSTR};
+use windows::ApplicationModel::Package;
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
@@ -57,19 +59,106 @@ pub struct InstalledApp {
     pub last_used: Option<String>,
 }
 
+/// What earlier scans resolved, by source, each with the stamp its source had
+/// then. An entry counts only while the source still has that stamp. A scan
+/// replaces the map with the sources it found, so it never holds more than
+/// what is installed.
+struct ScanCache<K, S, V>(Mutex<Arc<HashMap<K, (S, V)>>>);
+
+impl<K: std::hash::Hash + Eq, S: PartialEq, V: Clone> ScanCache<K, S, V> {
+    fn load(&self) -> Arc<HashMap<K, (S, V)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn store(&self, entries: HashMap<K, (S, V)>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(entries);
+    }
+}
+
+fn cached<K: std::hash::Hash + Eq, S: PartialEq, V: Clone>(
+    entries: &HashMap<K, (S, V)>,
+    key: &K,
+    stamp: &S,
+) -> Option<V> {
+    entries
+        .get(key)
+        .filter(|(known, _)| known == stamp)
+        .map(|(_, value)| value.clone())
+}
+
+/// Identifies one state of a file: a rewrite changes its time or its size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+}
+
+/// Threads one scan reads shortcuts or packages on. Nearly all of that time
+/// is spent waiting for the shell and the package repository.
+const READERS: usize = 4;
+
+/// Run `read` over `items` in parts, on a few threads, keeping their order.
+fn read_in_parts<T: Sync, R: Send>(items: &[T], read: impl Fn(&[T]) -> Vec<R> + Sync) -> Vec<R> {
+    // Smaller parts than one per thread, because some items take far longer.
+    let share = items.len().div_ceil(READERS * 4).max(1);
+    let parts = Mutex::new(items.chunks(share).enumerate());
+    let results = Mutex::new(Vec::new());
+    let work = || loop {
+        let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some((number, part)) = part else { break };
+        let result = read(part);
+        results
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((number, result));
+    };
+    thread::scope(|scope| {
+        for _ in 1..READERS.min(items.len()) {
+            // This thread also works, so a thread that does not start only
+            // costs time.
+            let _ = thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    results.sort_by_key(|(number, _)| *number);
+    results.into_iter().flat_map(|(_, result)| result).collect()
+}
+
 /// Aggregate Start-Menu shortcuts and UWP packages into one list.
 ///
 /// Errors from either source are swallowed — the goal is best-effort
 /// enumeration, not a guaranteed-complete catalog.
 pub fn list_installed_apps() -> Vec<InstalledApp> {
-    let mut out = Vec::new();
-    let t0 = std::time::Instant::now();
-    let sm = scan_start_menu();
-    tracing::debug!(target: "installed_apps", "scan_start_menu: {} entries ({}ms)", sm.len(), t0.elapsed().as_millis());
-    out.extend(sm);
-    let t1 = std::time::Instant::now();
-    let uwp = scan_uwp_packages();
-    tracing::debug!(target: "installed_apps", "scan_uwp_packages: {} entries ({}ms)", uwp.len(), t1.elapsed().as_millis());
+    let read_packages = || {
+        let t1 = std::time::Instant::now();
+        let uwp = scan_uwp_packages();
+        tracing::debug!(target: "installed_apps", "scan_uwp_packages: {} entries ({}ms)", uwp.len(), t1.elapsed().as_millis());
+        uwp
+    };
+    let (mut out, uwp) = thread::scope(|scope| {
+        let uwp = thread::Builder::new().spawn_scoped(scope, read_packages);
+        let t0 = std::time::Instant::now();
+        let sm = scan_start_menu();
+        tracing::debug!(target: "installed_apps", "scan_start_menu: {} entries ({}ms)", sm.len(), t0.elapsed().as_millis());
+        let uwp = match uwp {
+            Ok(uwp) => uwp.join().unwrap_or_default(),
+            Err(_) => read_packages(),
+        };
+        (sm, uwp)
+    });
     out.extend(uwp);
 
     // Dedupe by (kind, bundle_id) — Start Menu may list both a per-user and a
@@ -95,20 +184,68 @@ fn app_sort_key(a: &InstalledApp, b: &InstalledApp) -> std::cmp::Ordering {
 
 // ── Start Menu (.lnk) scan ───────────────────────────────────────────────────
 
+/// A shortcut's app, `None` when it does not start an `.exe`.
+type Shortcuts = HashMap<PathBuf, (FileStamp, Option<InstalledApp>)>;
+
 fn scan_start_menu() -> Vec<InstalledApp> {
+    static SHORTCUTS: OnceLock<ScanCache<PathBuf, FileStamp, Option<InstalledApp>>> =
+        OnceLock::new();
+    let cache = SHORTCUTS.get_or_init(|| ScanCache(Mutex::default()));
+    let (out, found) = scan_shortcuts(&start_menu_roots(), &cache.load());
+    cache.store(found);
+    out
+}
+
+/// The apps of every shortcut below `roots`, reading only those that `known`
+/// does not hold in their current state.
+fn scan_shortcuts(roots: &[PathBuf], known: &Shortcuts) -> (Vec<InstalledApp>, Shortcuts) {
+    let mut links = Vec::new();
+    for root in roots {
+        let _ = walk_for_lnks(root, &mut links);
+    }
+    let is_known = |link: &Link| {
+        let stamp = link.stamp.as_ref()?;
+        cached(known, &link.path, stamp)
+    };
+    let unread: Vec<&Link> = links
+        .iter()
+        .filter(|link| is_known(link).is_none())
+        .collect();
+    let mut read = read_in_parts(&unread, resolve_links).into_iter();
+
     let mut out = Vec::new();
-    let roots = start_menu_roots();
+    let mut found = HashMap::with_capacity(links.len());
+    for link in links {
+        let app = match is_known(&link) {
+            Some(app) => app,
+            // A failed read is not remembered: the next scan tries again.
+            None => match read.next() {
+                Some(Some(app)) => app,
+                _ => continue,
+            },
+        };
+        out.extend(app.clone());
+        if let Some(stamp) = link.stamp {
+            found.insert(link.path, (stamp, app));
+        }
+    }
+    (out, found)
+}
+
+/// Resolve each shortcut; the outer `None` marks one that could not be read.
+fn resolve_links(links: &[&Link]) -> Vec<Option<Option<InstalledApp>>> {
     // COM init for IShellLinkW. Best-effort — if Apartment-threaded init
     // fails (already-initialized as MTA on this thread), the calls below
     // still succeed because IShellLinkW is registered for both apartments.
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    for root in roots {
-        let _ = walk_for_lnks(&root, &mut out);
-    }
+    let apps = links
+        .iter()
+        .map(|link| resolve_lnk(&link.path).ok())
+        .collect();
     if init.is_ok() {
         unsafe { CoUninitialize() };
     }
-    out
+    apps
 }
 
 fn start_menu_roots() -> Vec<PathBuf> {
@@ -128,12 +265,24 @@ fn start_menu_roots() -> Vec<PathBuf> {
     out
 }
 
-fn walk_for_lnks(dir: &Path, sink: &mut Vec<InstalledApp>) -> std::io::Result<()> {
+/// A `.lnk` file and its current state, when that is readable.
+struct Link {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+}
+
+fn walk_for_lnks(dir: &Path, links: &mut Vec<Link>) -> std::io::Result<()> {
     let entries = std::fs::read_dir(dir)?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            let _ = walk_for_lnks(&path, sink);
+        // The directory listing already carries the metadata. Only a link
+        // needs a look at what it points to.
+        let metadata = match entry.metadata() {
+            Ok(metadata) if !metadata.is_symlink() => Some(metadata),
+            _ => std::fs::metadata(&path).ok(),
+        };
+        if metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) {
+            let _ = walk_for_lnks(&path, links);
             continue;
         }
         if path
@@ -144,15 +293,14 @@ fn walk_for_lnks(dir: &Path, sink: &mut Vec<InstalledApp>) -> std::io::Result<()
         {
             continue;
         }
-        if let Some(app) = resolve_lnk(&path) {
-            sink.push(app);
-        }
+        let stamp = metadata.as_ref().and_then(FileStamp::of);
+        links.push(Link { path, stamp });
     }
     Ok(())
 }
 
 /// Resolve a `.lnk` to its target via IShellLinkW. Returns `None` if the
-/// target isn't a `.exe` or the resolve failed.
+/// target isn't a `.exe`.
 ///
 /// The `launch_path` is the full commandline — the resolved executable path
 /// followed by `IShellLinkW::GetArguments` when non-empty. Many real-world
@@ -160,10 +308,14 @@ fn walk_for_lnks(dir: &Path, sink: &mut Vec<InstalledApp>) -> std::io::Result<()
 /// per-workspace VS Code shortcuts), so dropping the args would break
 /// `launch_app(path=...)` round-trips. The `bundle_id` stays as the exe
 /// path alone so the by-basename merge logic in list_apps still works.
-fn resolve_lnk(lnk_path: &Path) -> Option<InstalledApp> {
-    let (target, args) = unsafe { read_lnk_target(lnk_path) }.ok()?;
+fn resolve_lnk(lnk_path: &Path) -> windows::core::Result<Option<InstalledApp>> {
+    let (target, args) = unsafe { read_lnk_target(lnk_path) }?;
+    if target.is_empty() {
+        // The shell reports success without a target when it finds none now.
+        return Err(windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.into());
+    }
     if !target.to_ascii_lowercase().ends_with(".exe") {
-        return None;
+        return Ok(None);
     }
     let name = lnk_path
         .file_stem()
@@ -171,7 +323,7 @@ fn resolve_lnk(lnk_path: &Path) -> Option<InstalledApp> {
         .unwrap_or("")
         .to_owned();
     if name.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let last_used = std::fs::metadata(lnk_path)
@@ -194,13 +346,13 @@ fn resolve_lnk(lnk_path: &Path) -> Option<InstalledApp> {
         format!("{exe_token} {}", args.trim())
     };
 
-    Some(InstalledApp {
+    Ok(Some(InstalledApp {
         name,
         bundle_id: target,
         kind: "desktop".to_owned(),
         launch_path,
         last_used,
-    })
+    }))
 }
 
 /// COM-call into IShellLinkW / IPersistFile to read the target `.exe` path and
@@ -349,11 +501,91 @@ fn scan_uwp_packages() -> Vec<InstalledApp> {
     }
 }
 
+/// One state of an installed package. The full name carries the version. The
+/// folder and its files catch a developer package that changed under the same
+/// version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackageStamp {
+    folder: PathBuf,
+    manifest: FileStamp,
+    resources: Option<FileStamp>,
+    names: NameSources,
+}
+
+/// What `Package.DisplayName` depends on outside the package: the user's
+/// languages, and which packages are registered, because a language can come
+/// in a resource package of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NameSources {
+    languages: Vec<String>,
+    registered: u64,
+}
+
+impl NameSources {
+    /// `None` when either cannot be read; then nothing is reused.
+    fn read() -> Option<Self> {
+        let languages = windows::System::UserProfile::GlobalizationPreferences::Languages().ok()?;
+        Some(Self {
+            languages: languages.into_iter().map(|tag| tag.to_string()).collect(),
+            registered: package_registration_time()?,
+        })
+    }
+}
+
+/// When the current user's package repository last gained or lost an entry.
+fn package_registration_time() -> Option<u64> {
+    use windows::core::w;
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+    let mut key = HKEY::default();
+    let mut written = FILETIME::default();
+    // SAFETY: the key is closed once, after its only use.
+    unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"),
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+        .ok()
+        .ok()?;
+        let queried = RegQueryInfoKeyW(
+            key,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut written),
+        );
+        let _ = RegCloseKey(key);
+        queried.ok().ok()?;
+    }
+    Some(u64::from(written.dwHighDateTime) << 32 | u64::from(written.dwLowDateTime))
+}
+
+/// What reading a package's resources and manifest yields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackageDetails {
+    display: String,
+    app_id: String,
+}
+
 fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
+    static PACKAGES: OnceLock<ScanCache<String, PackageStamp, PackageDetails>> = OnceLock::new();
+    let cache = PACKAGES.get_or_init(|| ScanCache(Mutex::default()));
+    let known = cache.load();
     // Wrapped in catch_unwind because the WinRT activation path can panic on
     // very old Windows builds (pre-1809) that lack PackageManager altogether.
     let result = std::panic::catch_unwind(|| -> windows::core::Result<Vec<InstalledApp>> {
-        use windows::ApplicationModel::Package;
         use windows::Management::Deployment::{PackageManager, PackageTypes};
 
         let pm = PackageManager::new()?;
@@ -366,59 +598,20 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
             PackageTypes::Main,
         )?;
 
-        let mut out = Vec::new();
-        for pkg in packages {
-            // `pkg: Package` — annotate locally to satisfy the type
-            // inference paths through `id.FamilyName()` and friends.
-            let pkg: Package = pkg;
-            let id = match pkg.Id() {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let family_name = match id.FamilyName() {
-                Ok(h) => h.to_string(),
-                Err(_) => continue,
-            };
-            if family_name.is_empty() {
-                continue;
-            }
-
-            // (Frameworks: Visual C++ runtime, .NET shared assemblies,
-            // language packs etc.) — we'd ideally filter via
-            // `pkg.IsFramework()`, but that WinRT call has been observed
-            // to hang in Session 0 on some Win11 SKUs. Skipping for now;
-            // the opaque-family-name filter below catches most of the
-            // noise these would have contributed.
-
-            let raw_display = pkg.DisplayName().ok().map(|h| h.to_string());
-            let display = normalize_uwp_display_name(raw_display, &pkg, &family_name);
-
-            // Filter out packages whose display name ended up identical
-            // to the family name (e.g. `1527c705-839a-4832-...!App` for
-            // an opaque system Component without a `<Properties><DisplayName>`
-            // entry in its manifest). These show up as line noise in
-            // list_apps and are typically unactivatable system pieces
-            // the agent should never invoke. Real user-facing apps
-            // almost always have a meaningful DisplayName.
-            if display == family_name && looks_like_opaque_system_family(&family_name) {
-                continue;
-            }
-
-            // Resolve manifest Application.Id when available so launch_path
-            // works for multi-entry packages too; fallback to "App" for
-            // compatibility with single-entry packages.
-            let app_id = read_uwp_application_id(&pkg).unwrap_or_else(|| "App".to_owned());
-            let launch_path = format!("shell:appsFolder\\{family_name}!{app_id}");
-            let last_used = read_install_mtime(&pkg);
-
-            out.push(InstalledApp {
-                name: display,
-                bundle_id: family_name,
-                kind: "uwp".to_owned(),
-                launch_path,
-                last_used,
-            });
+        let packages: Vec<Package> = packages.into_iter().collect();
+        let names = NameSources::read();
+        let read = read_in_parts(&packages, |part| {
+            part.iter()
+                .filter_map(|pkg| read_package(pkg, &known, names.as_ref()))
+                .collect()
+        });
+        let mut out = Vec::with_capacity(read.len());
+        let mut found = HashMap::with_capacity(read.len());
+        for (app, entry) in read {
+            out.extend(app);
+            found.extend(entry);
         }
+        cache.store(found);
         Ok(out)
     });
 
@@ -458,15 +651,106 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
     }
 }
 
-/// Best-effort parse of AppxManifest.xml to extract the first Application Id.
-fn read_uwp_application_id(pkg: &windows::ApplicationModel::Package) -> Option<String> {
-    let base = pkg.InstalledPath().ok()?.to_string();
-    if base.is_empty() {
+type Packages = HashMap<String, (PackageStamp, PackageDetails)>;
+type PackageEntry = (String, (PackageStamp, PackageDetails));
+
+/// The app of one package, `None` for a system part, and what the next scan
+/// may reuse of it. `None` when the package has no usable identity.
+fn read_package(
+    pkg: &Package,
+    known: &Packages,
+    names: Option<&NameSources>,
+) -> Option<(Option<InstalledApp>, Option<PackageEntry>)> {
+    let id = pkg.Id().ok()?;
+    let family_name = id.FamilyName().ok()?.to_string();
+    if family_name.is_empty() {
         return None;
     }
-    let manifest = std::path::Path::new(&base).join("AppxManifest.xml");
-    let xml = std::fs::read_to_string(manifest).ok()?;
-    first_application_id(&xml)
+
+    // (Frameworks: Visual C++ runtime, .NET shared assemblies,
+    // language packs etc.) We'd ideally filter via
+    // `pkg.IsFramework()`, but that WinRT call has been observed
+    // to hang in Session 0 on some Win11 SKUs. Skipping for now;
+    // the opaque-family-name filter below catches most of the
+    // noise these would have contributed.
+
+    let folder = pkg
+        .InstalledPath()
+        .map(|path| path.to_string())
+        .ok()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let stamp = folder.as_ref().zip(names).and_then(|(folder, names)| {
+        let stamp = |file| FileStamp::of(&std::fs::metadata(folder.join(file)).ok()?);
+        Some(PackageStamp {
+            folder: folder.clone(),
+            manifest: stamp(MANIFEST)?,
+            resources: stamp("resources.pri"),
+            names: names.clone(),
+        })
+    });
+    let source = id.FullName().ok().map(|name| name.to_string()).zip(stamp);
+    let (details, keep) = match source
+        .as_ref()
+        .and_then(|(name, stamp)| cached(known, name, stamp))
+    {
+        Some(details) => (details, true),
+        None => {
+            let raw_display = pkg.DisplayName().ok().map(|name| name.to_string());
+            let manifest = folder
+                .as_ref()
+                .and_then(|folder| std::fs::read_to_string(folder.join(MANIFEST)).ok());
+            // A name that is missing or not resolved yet falls back below,
+            // as an unreadable manifest does, and is read again next time.
+            let named = raw_display
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|name| !name.is_empty() && !name.starts_with("ms-resource:"));
+            let complete = named && manifest.is_some();
+            let details = package_details(raw_display, manifest.as_deref(), &family_name);
+            (details, complete)
+        }
+    };
+    let entry = source
+        .filter(|_| keep)
+        .map(|(name, stamp)| (name, (stamp, details.clone())));
+    let PackageDetails { display, app_id } = details;
+
+    // Filter out packages whose display name ended up identical
+    // to the family name (e.g. `1527c705-839a-4832-...!App` for
+    // an opaque system Component without a `<Properties><DisplayName>`
+    // entry in its manifest). These show up as line noise in
+    // list_apps and are typically unactivatable system pieces
+    // the agent should never invoke. Real user-facing apps
+    // almost always have a meaningful DisplayName.
+    if display == family_name && looks_like_opaque_system_family(&family_name) {
+        return Some((None, entry));
+    }
+    let app = InstalledApp {
+        name: display,
+        launch_path: format!("shell:appsFolder\\{family_name}!{app_id}"),
+        bundle_id: family_name,
+        kind: "uwp".to_owned(),
+        last_used: folder.as_deref().and_then(read_install_mtime),
+    };
+    Some((Some(app), entry))
+}
+
+const MANIFEST: &str = "AppxManifest.xml";
+
+/// The display name and `Application.Id` of a package. Without a manifest Id,
+/// "App" keeps compatibility with single-entry packages.
+fn package_details(
+    raw_display: Option<String>,
+    manifest: Option<&str>,
+    family_name: &str,
+) -> PackageDetails {
+    PackageDetails {
+        display: normalize_uwp_display_name(raw_display, manifest, family_name),
+        app_id: manifest
+            .and_then(first_application_id)
+            .unwrap_or_else(|| "App".to_owned()),
+    }
 }
 
 /// The `Id` of the first `<Application>` element in an AppxManifest. The
@@ -525,7 +809,7 @@ fn first_application_id(xml: &str) -> Option<String> {
 
 fn normalize_uwp_display_name(
     raw_display: Option<String>,
-    pkg: &windows::ApplicationModel::Package,
+    manifest: Option<&str>,
     family_name: &str,
 ) -> String {
     let trimmed = raw_display
@@ -541,7 +825,7 @@ fn normalize_uwp_display_name(
     // Package.DisplayName(). When that happens, prefer manifest
     // Properties/DisplayName if it is a concrete user-facing string.
     if trimmed.starts_with("ms-resource:") {
-        if let Some(manifest_name) = read_uwp_manifest_display_name(pkg) {
+        if let Some(manifest_name) = manifest.and_then(manifest_display_name) {
             return manifest_name;
         }
     }
@@ -587,13 +871,7 @@ fn looks_like_opaque_system_family(family_name: &str) -> bool {
 }
 
 /// Best-effort parse of AppxManifest.xml to extract `<Properties><DisplayName>`.
-fn read_uwp_manifest_display_name(pkg: &windows::ApplicationModel::Package) -> Option<String> {
-    let base = pkg.InstalledPath().ok()?.to_string();
-    if base.is_empty() {
-        return None;
-    }
-    let manifest = std::path::Path::new(&base).join("AppxManifest.xml");
-    let xml = std::fs::read_to_string(manifest).ok()?;
+fn manifest_display_name(xml: &str) -> Option<String> {
     let key = "<DisplayName>";
     let start = xml.find(key)? + key.len();
     let rest = &xml[start..];
@@ -606,13 +884,8 @@ fn read_uwp_manifest_display_name(pkg: &windows::ApplicationModel::Package) -> O
     }
 }
 /// Resolve a UWP package's install-path mtime to an RFC3339 string.
-fn read_install_mtime(pkg: &windows::ApplicationModel::Package) -> Option<String> {
-    let path_hstring = pkg.InstalledPath().ok()?;
-    let path = path_hstring.to_string();
-    if path.is_empty() {
-        return None;
-    }
-    let meta = std::fs::metadata(&path).ok()?;
+fn read_install_mtime(folder: &Path) -> Option<String> {
+    let meta = std::fs::metadata(folder).ok()?;
     let modified = meta.modified().ok()?;
     let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     cua_driver_core::timestamp::unix_secs_to_rfc3339(duration.as_secs() as i64)
@@ -623,6 +896,93 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    fn app(name: &str) -> InstalledApp {
+        InstalledApp {
+            name: name.to_owned(),
+            bundle_id: format!(r"C:\Apps\{name}.exe"),
+            kind: "desktop".to_owned(),
+            launch_path: format!(r"C:\Apps\{name}.exe"),
+            last_used: None,
+        }
+    }
+
+    /// A shortcut is read once per state of its file. The marker entries
+    /// stand in for a first read, so a hit is visible as the marker.
+    #[test]
+    fn a_shortcut_is_reused_only_while_its_file_is_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Vendor");
+        std::fs::create_dir(&folder).unwrap();
+        let kept = folder.join("Kept.lnk");
+        let changed = folder.join("Changed.lnk");
+        let removed = folder.join("Removed.LNK");
+        for path in [&kept, &changed, &removed, &folder.join("Readme.txt")] {
+            std::fs::write(path, "not a shell link").unwrap();
+        }
+        let roots = [root.path().to_path_buf()];
+        let known: Shortcuts = [&kept, &changed, &removed]
+            .into_iter()
+            .map(|path| {
+                let stamp = FileStamp::of(&std::fs::metadata(path).unwrap()).unwrap();
+                let name = path.file_stem().unwrap().to_str().unwrap();
+                (path.clone(), (stamp, Some(app(name))))
+            })
+            .collect();
+        let names = |apps: &[InstalledApp]| {
+            let mut names: Vec<String> = apps.iter().map(|app| app.name.clone()).collect();
+            names.sort();
+            names
+        };
+        let (apps, found) = scan_shortcuts(&roots, &known);
+        assert_eq!(names(&apps), ["Changed", "Kept", "Removed"]);
+        assert_eq!(found.len(), 3, "only shortcuts are remembered");
+
+        std::fs::write(&changed, "rewritten, and longer than before").unwrap();
+        std::fs::remove_file(&removed).unwrap();
+        let (apps, found) = scan_shortcuts(&roots, &found);
+        assert_eq!(
+            names(&apps),
+            ["Kept"],
+            "the rewritten file is no shell link"
+        );
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            [&kept],
+            "failures and gone files leave"
+        );
+
+        let (apps, found) = scan_shortcuts(&roots, &Shortcuts::new());
+        assert!(
+            apps.is_empty() && found.is_empty(),
+            "nothing known, nothing readable"
+        );
+    }
+
+    #[test]
+    fn package_details_fall_back_as_the_manifest_allows() {
+        let manifest = "<Package><Properties><DisplayName>Notes</DisplayName></Properties>\
+            <Applications><Application Id=\"Main\"/></Applications></Package>";
+        let read = |raw: Option<&str>, manifest| {
+            let details = package_details(raw.map(str::to_owned), manifest, "Fam_1");
+            (details.display, details.app_id)
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(
+            read(Some(" Notizen "), Some(manifest)),
+            pair("Notizen", "Main")
+        );
+        assert_eq!(
+            read(Some("ms-resource:Name"), Some(manifest)),
+            pair("Notes", "Main")
+        );
+        assert_eq!(
+            read(Some("ms-resource:Name"), None),
+            pair("ms-resource:Name", "App")
+        );
+        assert_eq!(read(None, Some(manifest)), pair("Fam_1", "Main"));
+        assert_eq!(read(None, None), pair("Fam_1", "App"));
+    }
 
     #[test]
     fn first_application_id_skips_the_applications_wrapper() {
@@ -708,7 +1068,9 @@ mod tests {
                 );
             }
 
-            let app = resolve_lnk(&link_path).expect("discover environment shortcut");
+            let app = resolve_lnk(&link_path)
+                .expect("read environment shortcut")
+                .expect("discover environment shortcut");
             assert_eq!(
                 PathBuf::from(&app.bundle_id)
                     .canonicalize()
