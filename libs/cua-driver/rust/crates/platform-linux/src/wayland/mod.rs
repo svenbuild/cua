@@ -62,7 +62,7 @@ pub(crate) mod portal_screencast;
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
 use cua_driver_core::action_record::ActionTransport;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -944,6 +944,24 @@ fn screencopy_first_output() -> anyhow::Result<(Vec<u8>, Option<String>)> {
 
 /// Copy one output, or the first advertised output when `wanted` is `None`.
 fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+    let copy = screencopy_output_pixels(wanted)?;
+    let frame = &copy.frame;
+    let png =
+        cua_driver_core::image_utils::encode_rgba_to_png(&frame.rgba, frame.width, frame.height)?;
+    Ok((png, copy.output))
+}
+
+/// One output as the compositor copied it, in the panel's own orientation.
+struct OutputCopy {
+    frame: RgbaFrame,
+    /// Whether the buffer had one of the four 8-bit formats `frame` is
+    /// decoded from. Any other one was read as if it were Argb8888.
+    known_format: bool,
+    output: Option<String>,
+}
+
+/// [`screencopy_output`] before it is packed into a PNG.
+fn screencopy_output_pixels(wanted: Option<&str>) -> anyhow::Result<OutputCopy> {
     // The whole copy, connection included, waits at most this long.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     // On niri every round trip is bounded by it as well, so a stalled niri
@@ -994,6 +1012,7 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
             return Err(error);
         }
         if state.capture.failed {
+            cleanup_mmap(mmap_ptr, mmap_len, fd);
             anyhow::bail!("compositor signalled screencopy failure");
         }
         if state.capture.ready {
@@ -1041,7 +1060,7 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
         }
     }
 
-    let result = (|| -> anyhow::Result<Vec<u8>> {
+    let result = (|| -> anyhow::Result<(RgbaFrame, bool)> {
         let w = state.capture.width;
         let h = state.capture.height;
         let stride = state.capture.stride as usize;
@@ -1058,20 +1077,41 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
                 row
             };
             let base = src_row * stride;
-            for col in 0..(w as usize) {
-                let px = &raw[base + col * 4..base + col * 4 + 4];
-                let (r, g, b, a) = match wl_shm::Format::try_from(format).ok() {
-                    // Argb8888 / Xrgb8888 over wl_shm are little-endian BGRA / BGRX.
-                    Some(wl_shm::Format::Argb8888) => (px[2], px[1], px[0], px[3]),
-                    Some(wl_shm::Format::Xrgb8888) => (px[2], px[1], px[0], 255),
-                    Some(wl_shm::Format::Abgr8888) => (px[0], px[1], px[2], px[3]),
-                    Some(wl_shm::Format::Xbgr8888) => (px[0], px[1], px[2], 255),
-                    _ => (px[2], px[1], px[0], px[3]),
-                };
-                rgba.extend_from_slice(&[r, g, b, a]);
+            rgba.extend_from_slice(&raw[base..base + w as usize * 4]);
+        }
+        let format = wl_shm::Format::try_from(format).ok();
+        // Argb8888 / Xrgb8888 over wl_shm are little-endian BGRA / BGRX.
+        if !matches!(
+            format,
+            Some(wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888)
+        ) {
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
             }
         }
-        cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)
+        if matches!(
+            format,
+            Some(wl_shm::Format::Xrgb8888 | wl_shm::Format::Xbgr8888)
+        ) {
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+        let known_format = matches!(
+            format,
+            Some(
+                wl_shm::Format::Argb8888
+                    | wl_shm::Format::Xrgb8888
+                    | wl_shm::Format::Abgr8888
+                    | wl_shm::Format::Xbgr8888
+            )
+        );
+        let frame = RgbaFrame {
+            width: w,
+            height: h,
+            rgba,
+        };
+        Ok((frame, known_format))
     })();
 
     // Always tear down regardless of result.
@@ -1095,7 +1135,11 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
         .iter()
         .find(|(handle, _)| handle == &output)
         .and_then(|(_, name)| name.clone());
-    result.map(|png| (png, name))
+    result.map(|(frame, known_format)| OutputCopy {
+        frame,
+        known_format,
+        output: name,
+    })
 }
 
 /// Allocate an anonymous shared-memory file of `size` bytes and mmap it RW.
@@ -1510,6 +1554,16 @@ fn fit_niri_window_png(png: Vec<u8>, size: Option<(u32, u32)>) -> anyhow::Result
     let mut out = std::io::Cursor::new(Vec::new());
     image.write_to(&mut out, image::ImageFormat::Png)?;
     Ok(out.into_inner())
+}
+
+/// The pixels of output `name`, which must be upright (transform 0), or an
+/// error when the compositor's own copy cannot be used as it is.
+fn upright_output_pixels(name: &str) -> anyhow::Result<image::RgbaImage> {
+    let copy = screencopy_output_pixels(Some(name))?;
+    anyhow::ensure!(copy.known_format, "unsupported screencopy buffer format");
+    let frame = copy.frame;
+    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        .ok_or_else(|| anyhow::anyhow!("screencopy frame has the wrong size"))
 }
 
 fn crop_png_to_rect(
