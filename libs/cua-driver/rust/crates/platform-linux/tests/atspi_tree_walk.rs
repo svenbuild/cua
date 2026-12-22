@@ -42,6 +42,8 @@ enum Published {
     Nothing,
     /// Its window has no content yet.
     BareWindow,
+    /// Its menu bar has the menus of [`menus`].
+    Menus,
 }
 
 /// How the application misbehaves during one walk.
@@ -83,6 +85,7 @@ impl App {
         match (*self.published.lock().unwrap(), node.id.as_str()) {
             (Published::Nothing, "root") | (Published::BareWindow, "frame") => Vec::new(),
             (Published::BareWindow, "app") => vec!["frame".into()],
+            (Published::Menus, "menus") => menus().into_iter().map(|menu| menu.id).collect(),
             _ => node.children.clone(),
         }
     }
@@ -312,6 +315,22 @@ impl A11yBus {
     }
 }
 
+const MENUS: usize = 12;
+
+/// More closed menus than a walk reads ahead at first.
+fn menus() -> Vec<Node> {
+    let menu = |i| Node {
+        id: format!("menu{i}"),
+        role: "menu",
+        name: format!("Menu {i}"),
+        states: vec![State::Showing, State::Visible, State::Enabled],
+        children: vec!["open".into(), "close".into()],
+        actions: vec!["click"],
+        ..Default::default()
+    };
+    (0..MENUS).map(menu).collect()
+}
+
 fn nodes() -> Vec<Node> {
     let shown = vec![State::Showing, State::Visible, State::Enabled];
     let node = |id: &str, role: &'static str, name: &str, children: &[&str]| Node {
@@ -446,7 +465,8 @@ fn start() -> Option<(
             "<busconfig><type>session</type>\
              <listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
              <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
-             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy>\
+             <limit name=\"max_replies_per_connection\">50000</limit></busconfig>",
             dir.path().display()
         ),
     )
@@ -492,7 +512,7 @@ fn start() -> Option<(
             .set(service.unique_name().unwrap().to_string())
             .unwrap();
         let server = service.object_server();
-        for (place, node) in (0..).zip(nodes()) {
+        for (place, node) in (0..).zip(nodes().into_iter().chain(menus())) {
             let path = path(&node.id);
             if !node.actions.is_empty() {
                 let action = Action(node.clone(), app.clone());
@@ -760,12 +780,41 @@ fn a_walk_returns_the_tree_in_order_and_asks_only_what_it_may() {
     let _ = young.kill();
     let _ = young.wait();
 
+    walks_at_the_same_time_do_not_hold_each_other_up(&app);
     a_tree_that_comes_later_is_seen(&app, begin);
 }
 
-/// Knowing that a window had no tree only spares the waiting for one. Every
-/// read still looks, so a tree is in the first read that starts after it was
-/// published.
+/// The walks share one connection. A look into a closed menu is awaited while
+/// nobody polls the nodes read ahead, so these must not keep the connection.
+fn walks_at_the_same_time_do_not_hold_each_other_up(app: &App) {
+    app.publish(Published::Menus);
+    let read = || {
+        let started = Instant::now();
+        let long = Duration::from_secs(10);
+        let tree = walk_tree_bounded_within(std::process::id(), 0, None, None, None, long);
+        (tree.tree_markdown, started.elapsed())
+    };
+    let (alone, _) = read();
+    let closed = alone.matches("closed menu, 2 items").count();
+    assert_eq!(closed, MENUS, "{alone}");
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..15 {
+                    let (tree, elapsed) = read();
+                    assert_eq!(tree, alone);
+                    // A call that is held up ends after 3 s.
+                    assert!(elapsed < Duration::from_millis(2900), "{elapsed:?}");
+                }
+            });
+        }
+    });
+    app.publish(Published::Everything);
+}
+
+/// Knowing that an application was not registered only spares the waiting for
+/// it. Every read still looks, so a tree is in the first read that starts
+/// after it was published.
 fn a_tree_that_comes_later_is_seen(app: &App, begin: Instant) {
     let this = std::process::id();
     let read = |xid| {
@@ -777,14 +826,15 @@ fn a_tree_that_comes_later_is_seen(app: &App, begin: Instant) {
     let past_start = Duration::from_secs(16).saturating_sub(begin.elapsed());
     std::thread::sleep(past_start);
 
-    // Two windows: one of an application that is not registered, one that is
-    // registered and empty. Both are known after two reads 5 s apart.
+    // Two windows: one of an application that is not registered, known after
+    // two reads 5 s apart, and one that is registered and empty. That one may
+    // be filled by the next click, so every read waits for it.
     let (unregistered, bare) = (0, 77);
     for expected in [4, 4, 1] {
         app.publish(Published::Nothing);
         assert_eq!(tries(app, this, unregistered), expected);
         app.publish(Published::BareWindow);
-        assert_eq!(tries(app, this, bare), expected);
+        assert_eq!(tries(app, this, bare), 4);
         if expected == 4 {
             std::thread::sleep(Duration::from_millis(5100));
         }
@@ -792,6 +842,18 @@ fn a_tree_that_comes_later_is_seen(app: &App, begin: Instant) {
     // Another window of the same process gets every try.
     app.publish(Published::Nothing);
     assert_eq!(tries(app, this, 78), 4);
+
+    // The empty window is filled after a read of it has started.
+    app.publish(Published::BareWindow);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            app.publish(Published::Everything);
+        });
+        let (tree, _) = read(bare);
+        assert!(tree.starts_with(BEFORE_SLOW), "{tree}");
+    });
+    app.publish(Published::Nothing);
 
     // The longest delay: a tree published during a read that no longer waits
     // is in the next read. Before, that read waited up to 450 ms for it.

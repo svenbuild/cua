@@ -2562,6 +2562,8 @@ async fn collect_visited_bounded_opts<'a>(
         }
     }
 
+    drop(reads);
+
     // Some Chromium windows publish the page in the ordinary tree but
     // not via Collection.GetMatches. A short walk would spend half its
     // budget polling again on every call. Seeing a child of the document

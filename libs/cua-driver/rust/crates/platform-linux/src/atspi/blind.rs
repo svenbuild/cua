@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Windows known to publish no accessibility tree.
+//! Windows of applications known not to be on the accessibility bus.
 //!
-//! A bridge can register late, so a walk that finds nothing below the window
-//! waits and tries again, three times. For an application that has no bridge
-//! at all (a terminal, a game, an Electron app started without
-//! accessibility) every read paid that wait. Once all tries have come back
-//! empty for a process that is past its start, and again some seconds later,
-//! the next reads try once.
+//! A bridge can register late, so a walk that finds no application waits and
+//! tries again, three times. For an application that has no bridge at all (a
+//! terminal, a game, an Electron app started without accessibility) every
+//! read paid that wait. Once all tries have come back empty for a process
+//! that is past its start, and again some seconds later, the next reads try
+//! once.
+//!
+//! A registered application whose window is still empty is never remembered:
+//! a click may fill it, and the read after the click waits for that.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -78,19 +81,19 @@ fn key(pid: u32, xid: u64) -> Option<Key> {
     Some((pid, crate::proc_fs::process_instance_id(pid)?, xid))
 }
 
-/// Whether window `xid` of `pid` recently showed no tree after every try.
+/// Whether `pid`, asked for window `xid`, was recently not found in any try.
 pub(super) fn is_known(pid: u32, xid: u64) -> bool {
     key(pid, xid).is_some_and(|key| blind().contains(key, Instant::now()))
 }
 
-/// Every try for this window came back empty.
+/// Every try found no application for `pid`.
 pub(super) fn remember(pid: u32, xid: u64) {
     if let Some((key, age)) = key(pid, xid).zip(crate::proc_fs::process_age(pid)) {
         blind().insert(key, age, Instant::now());
     }
 }
 
-/// The window published a tree.
+/// The application is registered.
 pub(super) fn forget(pid: u32, xid: u64) {
     if let Some(key) = key(pid, xid) {
         blind().0.remove(&key);

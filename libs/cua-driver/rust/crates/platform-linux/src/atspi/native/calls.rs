@@ -8,6 +8,9 @@
 //! at a time. With dozens in flight the looking costs more than the calls,
 //! and a pending call that nobody polls stops the whole connection. Here one
 //! task reads the replies and wakes only the call each one belongs to.
+//!
+//! Another task sends the calls. zbus hands its fair send lock to the next in
+//! line, so a call that nobody polls just then would keep it from everybody.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -15,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use serde::{de::DeserializeOwned, Serialize};
-use tokio::sync::{oneshot, OnceCell};
+use tokio::sync::{mpsc, oneshot, OnceCell};
 use tokio::time::Instant;
 use zbus::message::{Message, Type as MessageType};
 use zbus::zvariant::{DynamicType, OwnedValue, Type};
@@ -62,6 +65,7 @@ impl Replies {
 
 pub(super) struct Calls {
     connection: zbus::Connection,
+    outgoing: mpsc::UnboundedSender<(NonZeroU32, Message)>,
     replies: Arc<Mutex<Replies>>,
 }
 
@@ -109,8 +113,22 @@ impl Calls {
             routed.closed = true;
             routed.waiting.clear();
         });
+        let (outgoing, mut queued) = mpsc::unbounded_channel::<(NonZeroU32, Message)>();
+        let (sender, waited) = (connection.clone(), replies.clone());
+        super::runtime().spawn(async move {
+            while let Some((call, message)) = queued.recv().await {
+                // Given up before its turn: the application is not asked.
+                if !waited.lock().unwrap().waiting.contains_key(&call) {
+                    continue;
+                }
+                if sender.send(&message).await.is_err() {
+                    waited.lock().unwrap().waiting.remove(&call);
+                }
+            }
+        });
         Self {
             connection,
+            outgoing,
             replies,
         }
     }
@@ -213,7 +231,9 @@ impl Calls {
             replies.waiting.insert(serial, answer);
         }
         let _waiting = Waiting(&self.replies, serial);
-        self.connection.send(&message).await?;
+        self.outgoing
+            .send((serial, message))
+            .map_err(|_| closed())?;
         let reply = reply.await.map_err(|_| closed())?;
         match reply.message_type() {
             MessageType::Error => Err(reply.into()),
