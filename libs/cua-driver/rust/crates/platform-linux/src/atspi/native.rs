@@ -214,6 +214,10 @@ macro_rules! dlog {
     };
 }
 
+mod calls;
+// Below the macro it uses.
+mod node_read;
+
 /// Shared multi-threaded Tokio runtime for the blocking AT-SPI entry points.
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -1188,6 +1192,53 @@ async fn resolve_app_for_pid<'a>(
     }
 }
 
+/// A node the walk has discovered and not yet visited.
+struct Queued {
+    oref: RawObjectRef,
+    depth: usize,
+    /// What `max_depth` bounds: an anonymous wrapper passes its own to its
+    /// children (see [`is_anonymous_wrapper`]).
+    logical_depth: usize,
+    /// Inherited from ancestors, so editables in page content can be told
+    /// from chrome.
+    in_web_doc: bool,
+    /// The seed's position in `get_children()` order, inherited so that every
+    /// node carries the identity of the top-level window it belongs to.
+    frame_ordinal: usize,
+    /// Its read, once started.
+    read: Option<usize>,
+}
+
+impl Queued {
+    async fn start<'a>(
+        &mut self,
+        conn: &'a AccessibilityConnection,
+        reads: &mut node_read::ReadAhead<'a>,
+        owners: &mut std::collections::HashMap<String, Option<String>>,
+    ) -> usize {
+        let address = identity_ref(conn, &self.oref, owners).await;
+        let address = address.unwrap_or_else(|| self.oref.clone());
+        let ticket = reads.start(self.oref.clone(), address, self.depth);
+        self.read = Some(ticket);
+        ticket
+    }
+}
+
+/// Extents of `acc`, whose interfaces are known to include Component.
+async fn component_extents(
+    calls: &calls::Calls,
+    acc: &AccessibleProxy<'_>,
+    coord: CoordType,
+) -> Option<(i32, i32, i32, i32)> {
+    let node = RawObjectRef {
+        name: acc.inner().destination().to_string(),
+        path: acc.inner().path().to_string(),
+    };
+    let component = "org.a11y.atspi.Component";
+    let extents = calls.call(&node.name, &node, component, "GetExtents", &coord);
+    extents.await?.ok()
+}
+
 /// Depth-first, pre-order walk of an application's windows. Mirrors the old
 /// pyatspi `walk`/`collect` traversal so element indices stay stable.
 #[allow(dead_code)]
@@ -2019,15 +2070,9 @@ async fn collect_visited_bounded_opts<'a>(
     // open state cannot be told from AT-SPI states alone (gail, focus elsewhere).
     let mut pid_popups: Option<Vec<crate::input::PopupWindow>> = None;
 
-    // Stack of (object ref, depth, logical depth, in_web_doc, frame_ordinal).
-    // The logical depth is what `max_depth` bounds: an anonymous wrapper
-    // passes its own to its children (see `is_anonymous_wrapper`). Seed with the
-    // app's windows; push children reversed so siblings pop left-to-right and
-    // each subtree completes before the next sibling (pre-order). `in_web_doc`
-    // is inherited from ancestors so editables in page content can be told from
-    // chrome. `frame_ordinal` is the seed's position in `get_children()` order
-    // and is likewise inherited, so every node carries the identity of the
-    // top-level window it belongs to.
+    // Seed the stack with the app's windows; push children reversed so
+    // siblings pop left-to-right and each subtree completes before the next
+    // sibling (pre-order).
     let (seeds, app_answered): (Vec<RawObjectRef>, bool) = match probed {
         Some(children) => (
             children
@@ -2125,23 +2170,24 @@ async fn collect_visited_bounded_opts<'a>(
     // about. Ordinals stay the application's own, so `render` still scopes
     // by the same identity; only the visiting order (and thus the index
     // space of this snapshot) changes.
-    let mut ordered: Vec<(RawObjectRef, usize, usize, bool, usize)> = seeds
+    let mut ordered: Vec<Queued> = seeds
         .iter()
         .cloned()
         .enumerate()
-        .map(|(ordinal, r)| (r, 0usize, 0usize, false, ordinal))
+        .map(|(frame_ordinal, oref)| Queued {
+            oref,
+            depth: 0,
+            logical_depth: 0,
+            in_web_doc: false,
+            frame_ordinal,
+            read: None,
+        })
         .collect();
-    if let Some(scope) = scoped_frame {
-        if let Some(position) = ordered
-            .iter()
-            .position(|(_, _, _, _, ordinal)| *ordinal == scope)
-        {
-            let scoped = ordered.remove(position);
-            ordered.insert(0, scoped);
-        }
+    if let Some(scope) = scoped_frame.filter(|scope| *scope < ordered.len()) {
+        let scoped = ordered.remove(scope);
+        ordered.insert(0, scoped);
     }
-    let mut stack: Vec<(RawObjectRef, usize, usize, bool, usize)> =
-        ordered.into_iter().rev().collect();
+    let mut stack: Vec<Queued> = ordered.into_iter().rev().collect();
     // Direct children of a `menu bar`: a top-level menu whose popup is not
     // open keeps its child count but is not descended into.
     let mut menubar_children: std::collections::HashSet<(String, String)> =
@@ -2185,82 +2231,55 @@ async fn collect_visited_bounded_opts<'a>(
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
 
-    while let Some((oref, depth, logical_depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
+    let mut reads = node_read::ReadAhead::new(conn, child_cap).await?;
+    while let Some(mut node) = stack.pop() {
         if budget == 0 {
             dlog!("node budget exhausted; truncating walk");
             truncation = Some("node_budget");
-            stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
+            stack.push(node);
             break;
         }
         if tokio::time::Instant::now() >= deadline {
             dlog!("collect_visited time budget exhausted; returning partial walk");
             truncation = Some("timeout");
-            stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
+            stack.push(node);
             break;
         }
-        // WebKitGTK publishes its embedded page on a distinct WebProcess
-        // D-Bus peer and can expose blank role names for the entire subtree.
-        // The peer identity is therefore the reliable document boundary when
-        // role-based AT-SPI discovery cannot identify one.
-        let in_web_doc = inherited_web_doc || is_web_process_bus(&oref.name);
-
-        // accessible_for builds a proxy whose first use round-trips to the
-        // target app. On a modal-grabbed (AT-SPI-unresponsive) app this is the
-        // await that actually hangs, so it MUST carry the per-call timeout —
-        // otherwise the loop never returns to the deadline check at the top and
-        // the walk stalls past OP_TIMEOUT for callers without an outer guard
-        // (snapshot bounds, insert_text). That was the residual #1936 hang.
-        let object_identity = identity_ref(conn, &oref, &mut identity_owners).await;
-        let frame_identity = identity_ref(conn, &seeds[frame_ordinal], &mut identity_owners).await;
-        let acc = match call(accessible_for(
-            conn,
-            object_identity.as_ref().unwrap_or(&oref),
-        ))
-        .await
-        {
-            Some(Ok(a)) => a,
-            Some(Err(error)) => {
-                dlog!("  accessible_for failed: {error:#}");
-                continue;
-            }
-            None => {
-                if tokio::time::Instant::now() >= deadline {
-                    truncation = Some("timeout");
-                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
-                    break;
-                }
-                consecutive_timeouts += 1;
-                if consecutive_timeouts >= 3 {
-                    dlog!(
-                        "{} consecutive AT-SPI timeouts (accessible_for); app unresponsive, bailing walk",
-                        consecutive_timeouts
-                    );
-                    truncation = Some("app_unresponsive");
-                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
-                    break;
-                }
-                continue;
+        // This node, then the ones the walk visits next.
+        if node.read.is_none() {
+            node.start(conn, &mut reads, &mut identity_owners).await;
+        }
+        let room = reads.room(budget);
+        let next = stack.iter_mut().rev().take(node_read::MAX_WINDOW);
+        for next in next.filter(|next| next.read.is_none()).take(room) {
+            next.start(conn, &mut reads, &mut identity_owners).await;
+        }
+        let read = loop {
+            let ticket = match node.read.take() {
+                Some(ticket) => ticket,
+                None => node.start(conn, &mut reads, &mut identity_owners).await,
+            };
+            if let Some(read) = reads.finish(ticket).await {
+                break read;
             }
         };
-
-        // Interfaces gate every other query; if even this times out the node is
-        // unreachable, so skip it rather than stall.
-        let ifaces = match call(acc.get_interfaces()).await {
-            Some(Ok(i)) => {
+        let facts = match read {
+            node_read::NodeRead::Facts(facts) => {
                 consecutive_timeouts = 0;
-                i
+                *facts
             }
             // A completed-but-errored call is node-specific; keep walking.
-            Some(Err(error)) => {
-                dlog!("  get_interfaces failed: {error:#}");
+            node_read::NodeRead::Failed => continue,
+            node_read::NodeRead::Tooltip => {
+                consecutive_timeouts = 0;
                 continue;
             }
             // A timeout means the app didn't answer in CALL_TIMEOUT. A run of
             // these means the whole app is wedged — bail so callers fall back.
-            None => {
+            node_read::NodeRead::TimedOut => {
                 if tokio::time::Instant::now() >= deadline {
                     truncation = Some("timeout");
-                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
+                    stack.push(node);
                     break;
                 }
                 consecutive_timeouts += 1;
@@ -2270,96 +2289,59 @@ async fn collect_visited_bounded_opts<'a>(
                         consecutive_timeouts
                     );
                     truncation = Some("app_unresponsive");
-                    stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
+                    stack.push(node);
                     break;
                 }
                 continue;
             }
         };
-        let has_action = ifaces.contains(Interface::Action);
+        let Queued {
+            oref,
+            depth,
+            logical_depth,
+            in_web_doc: inherited_web_doc,
+            frame_ordinal,
+            ..
+        } = node;
+        // WebKitGTK publishes its embedded page on a distinct WebProcess
+        // D-Bus peer and can expose blank role names for the entire subtree.
+        // The peer identity is therefore the reliable document boundary when
+        // role-based AT-SPI discovery cannot identify one.
+        let in_web_doc = inherited_web_doc || is_web_process_bus(&oref.name);
+        let object_identity = identity_ref(conn, &oref, &mut identity_owners).await;
+        let frame_identity = identity_ref(conn, &seeds[frame_ordinal], &mut identity_owners).await;
+        let node_read::NodeFacts {
+            acc,
+            ifaces,
+            role,
+            mut name,
+            description,
+            value,
+            document_uri,
+            actions,
+            state,
+            children: children_r,
+            huge,
+        } = facts;
+        let state = state.as_ref();
+        if let Some(count) = huge {
+            huge_containers.push((count, visited.len()));
+        }
         let has_editable = ifaces.contains(Interface::EditableText);
         let has_value = ifaces.contains(Interface::Value);
         let has_component = ifaces.contains(Interface::Component);
-        let has_text = ifaces.contains(Interface::Text);
-
-        // A toplevel transient of role `tool tip` is never read or entered:
-        // gail (GTK2, e.g. GIMP 2.10) answers `name` on a tooltip-role popup
-        // whose child is not a plain label with a `g_message` ("ATK_ROLE_TOOLTIP
-        // object found, but doesn't look like a tooltip"), which GIMP shows as
-        // a "GIMP Message" dialog. Such a popup exists only after the real
-        // pointer hovered a widget (foreground delivery); it carries no
-        // actionable element, so skipping it changes nothing else. One extra
-        // round-trip per toplevel, not per node.
-        if depth == 0 {
-            if let Some(Ok(role)) = accessible_role_name(&acc).await {
-                if is_tooltip_role(&role) {
-                    dlog!("skipping tooltip toplevel {}", oref.path);
-                    continue;
-                }
-            }
-        }
-        // These four are independent — issue them concurrently to cut the
-        // per-node round-trip cost (large trees like Chromium's have hundreds
-        // of nodes, so sequential reads dominate the walk time).
-        let (role_r, name_r, state_r, count_r) = tokio::join!(
-            accessible_role_name(&acc),
-            call(acc.name()),
-            call(acc.get_state()),
-            call(raw_child_count(zconn, &oref)),
-        );
-        // Fetch the child list only for real containers within the cap: leaves
-        // (the majority of nodes) save a round-trip, and a huge container is
-        // never enumerated (see CHILD_ENUMERATION_CAP).
-        let children_r: Option<Result<Vec<RawObjectRef>>> = match count_r {
-            Some(Ok(count)) if count <= 0 => Some(Ok(Vec::new())),
-            Some(Ok(count)) if count as usize > child_cap => {
-                huge_containers.push((count as usize, visited.len()));
-                Some(Ok(Vec::new()))
-            }
-            Some(Ok(_)) => call(raw_children(zconn, &oref)).await,
-            // Count unavailable (older bridges, error): fall back to the
-            // historical unconditional fetch.
-            Some(Err(_)) => call(raw_children(zconn, &oref)).await,
-            None => None,
-        };
-        let role = match role_r {
-            Some(Ok(r)) => r,
-            _ => String::new(),
-        };
-        let mut name = match name_r {
-            Some(Ok(n)) => n,
-            _ => String::new(),
-        };
-        let focused = matches!(state_r.as_ref(), Some(Ok(s)) if s.contains(State::Focused));
+        let focused = state.is_some_and(|state| state.contains(State::Focused));
         let role_lower = role.to_ascii_lowercase();
-        // Chromium puts the Document interface on nearly every node; only a
-        // document's own URI names the rendered page, so read it there alone.
-        let has_document = ifaces.contains(Interface::Document)
-            && matches!(role_lower.as_str(), "document web" | "document frame");
         let checked = if role_lower.contains("check") {
-            state_r
-                .as_ref()
-                .and_then(|state| state.as_ref().ok())
-                .map(|state| state.contains(State::Checked))
+            state.map(|state| state.contains(State::Checked))
         } else {
             None
         };
-        let enabled = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .map(is_enabled_state);
-        let selectable = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .is_some_and(|state| state.contains(State::Selectable));
-        let (showing, offscreen) = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .map_or((true, false), |state| listing_state(&role_lower, state));
-        let expanded = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .is_some_and(|state| state.contains(State::Expanded));
+        let enabled = state.map(is_enabled_state);
+        let selectable = state.is_some_and(|state| state.contains(State::Selectable));
+        let (showing, offscreen) =
+            state.map_or((true, false), |state| listing_state(&role_lower, state));
+        let expanded = state.is_some_and(|state| state.contains(State::Expanded));
         let under_menubar = menubar_children.remove(&(oref.name.clone(), oref.path.clone()));
         let selected = if role_lower.contains("check") {
             checked
@@ -2368,113 +2350,10 @@ async fn collect_visited_bounded_opts<'a>(
             || role_lower.contains("menu item")
             || matches!(role_lower.as_str(), "tab" | "page tab" | "tab item")
         {
-            state_r
-                .as_ref()
-                .and_then(|state| state.as_ref().ok())
-                .map(|state| state.contains(State::Selected) || state.contains(State::Checked))
+            state.map(|state| state.contains(State::Selected) || state.contains(State::Checked))
         } else {
             None
         };
-
-        // Collect action names, numeric value, and (crucially) Text-interface
-        // content. Only touch `proxies` when an interface is actually present,
-        // and drop the borrow before `acc` moves into `visited`.
-        let mut actions: Vec<String> = Vec::new();
-        let mut value: Option<String> = None;
-        let mut document_uri: Option<String> = None;
-        let mut text_content = String::new();
-        if has_action || has_value || has_text || has_document {
-            if let Some(Ok(proxies)) = call(acc.proxies()).await {
-                if has_action {
-                    if let Some(Ok(ap)) = call(proxies.action()).await {
-                        let n = call(ap.n_actions()).await.and_then(|r| r.ok()).unwrap_or(0);
-                        for i in 0..n {
-                            // Preserve the AT-SPI action index even when an
-                            // individual name lookup fails. `do_action` takes
-                            // this original index, so compacting the vector
-                            // could otherwise actuate a different action than
-                            // the name we selected.
-                            actions.push(
-                                call(ap.get_name(i))
-                                    .await
-                                    .and_then(|result| result.ok())
-                                    .unwrap_or_default(),
-                            );
-                        }
-                    }
-                }
-                if has_value {
-                    if let Some(Ok(vp)) = call(proxies.value()).await {
-                        value = call(vp.current_value())
-                            .await
-                            .and_then(|r| r.ok())
-                            .map(format_value);
-                    }
-                }
-                // Text content is where editable/entry text (the typed string)
-                // lives; `name` is usually empty for such widgets.
-                if has_text {
-                    if let Some(Ok(tp)) = call(proxies.text()).await {
-                        let count = call(tp.character_count())
-                            .await
-                            .and_then(|r| r.ok())
-                            .unwrap_or(0);
-                        if count > 0 {
-                            let (start, end) =
-                                text_read_range(count, is_terminal_role(&role_lower));
-                            if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
-                                text_content = t;
-                            }
-                        }
-                    }
-                }
-                if has_document {
-                    if let Some(Ok(document)) = call(proxies.document()).await {
-                        // Chromium maps AXTreeData.url to the standard ATK /
-                        // AT-SPI Document "URI" attribute. It is the rendered
-                        // destination, unlike localized names and titles.
-                        document_uri = call(document.get_attribute_value("URI"))
-                            .await
-                            .and_then(|result| result.ok())
-                            .filter(|uri| !uri.trim().is_empty());
-                    }
-                }
-            }
-        }
-
-        // Text content becomes the value of an editable widget or terminal,
-        // and the display name of an unnamed text widget (see
-        // `promote_text_content`).
-        let terminal = is_terminal_role(&role_lower);
-        (value, name) = promote_text_content(
-            &role_lower,
-            has_editable,
-            has_value,
-            value,
-            text_content,
-            name,
-        );
-
-        // AT-SPI `Description` for controls (one `Get` per actionable node,
-        // never for passive containers/labels): Qt reports tooltips there.
-        let is_control = has_action
-            || has_value
-            || has_editable
-            || (has_component && is_control_role(&role_lower));
-        let mut description = String::new();
-        if is_control {
-            if let Some(Ok(text)) = call(acc.description()).await {
-                description = text.trim().to_owned();
-            }
-        }
-        // An unnamed value/editable control: its `LABELLED_BY` relation names
-        // it (GTK grids, Qt forms with buddies). One relation read plus one
-        // name read, only for the controls that need it.
-        if name.trim().is_empty() && (has_value || has_editable || is_control_role(&role_lower)) {
-            if let Some(label) = labelled_by_name(conn, &acc).await {
-                name = label;
-            }
-        }
 
         // Children inherit web-document context, plus this node's own role.
         let child_in_web_doc = in_web_doc || is_document_role(&role);
@@ -2490,7 +2369,12 @@ async fn collect_visited_bounded_opts<'a>(
                 enabled,
             );
 
-        name = terminal_display_name(terminal, indexable, name, value.as_deref());
+        name = terminal_display_name(
+            is_terminal_role(&role_lower),
+            indexable,
+            name,
+            value.as_deref(),
+        );
 
         // Enqueue children (fetched above) before moving `acc` into `visited`.
         // Honor max_depth: skip enqueueing descendants whose logical depth
@@ -2527,18 +2411,17 @@ async fn collect_visited_bounded_opts<'a>(
             if focused {
                 closed_menu = false;
             } else if let Some(Ok(children)) = &children_r {
-                let mut leading: Vec<AccessibleProxy<'_>> = Vec::new();
-                for child_ref in children.iter().take(MENU_PEEK_CHILDREN) {
-                    if let Some(Ok(child)) = call(accessible_for(conn, child_ref)).await {
-                        if let Some(Ok(state)) = call(child.get_state()).await {
-                            if is_showing_state(&state) {
-                                closed_menu = false;
-                                break;
-                            }
-                        }
-                        leading.push(child);
-                    }
-                }
+                let peeks = children.iter().take(MENU_PEEK_CHILDREN).map(|child| async {
+                    let child = call(accessible_for(conn, child)).await?.ok()?;
+                    let state = call(child.get_state()).await.and_then(|state| state.ok());
+                    Some((child, state.is_some_and(|state| is_showing_state(&state))))
+                });
+                let leading: Vec<_> = futures_util::future::join_all(peeks)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                closed_menu = !leading.iter().any(|(_, showing)| *showing);
                 if closed_menu {
                     // gail with the focus elsewhere (the caller's window is
                     // not active, so the popped-up menu is not FOCUSED): the
@@ -2555,7 +2438,7 @@ async fn collect_visited_bounded_opts<'a>(
                         pid_popups = Some(popups);
                     }
                     if let Some(popups) = pid_popups.as_ref().filter(|popups| !popups.is_empty()) {
-                        for child in &leading {
+                        for (child, _) in &leading {
                             let Some(Ok(proxies)) = call(child.proxies()).await else {
                                 continue;
                             };
@@ -2599,15 +2482,14 @@ async fn collect_visited_bounded_opts<'a>(
                             menubar_children.insert((c.name.clone(), c.path.clone()));
                         }
                     }
-                    for c in children.into_iter().rev() {
-                        stack.push((
-                            c,
-                            depth + 1,
-                            child_logical_depth,
-                            child_in_web_doc,
-                            frame_ordinal,
-                        ));
-                    }
+                    stack.extend(children.into_iter().rev().map(|oref| Queued {
+                        oref,
+                        depth: depth + 1,
+                        logical_depth: child_logical_depth,
+                        in_web_doc: child_in_web_doc,
+                        frame_ordinal,
+                        read: None,
+                    }));
                 }
                 Some(Err(error)) => dlog!("  get_children failed: {error:#}"),
                 None => dlog!("  get_children timed out"),
@@ -2744,34 +2626,6 @@ fn is_value_control_role(role_lower: &str) -> bool {
         role_lower,
         "spin button" | "slider" | "scroll bar" | "progress bar" | "combo box" | "entry" | "text"
     )
-}
-
-/// The name of the first `LABELLED_BY` target of `acc`, when it has one.
-async fn labelled_by_name(
-    conn: &AccessibilityConnection,
-    acc: &AccessibleProxy<'_>,
-) -> Option<String> {
-    let relations = call(acc.get_relation_set()).await?.ok()?;
-    for (kind, targets) in relations {
-        if kind != atspi::RelationType::LabelledBy {
-            continue;
-        }
-        for target in targets {
-            let Some(raw) = RawObjectRef::from_atspi(&target) else {
-                continue;
-            };
-            let Some(Ok(label)) = call(accessible_for(conn, &raw)).await else {
-                continue;
-            };
-            if let Some(Ok(text)) = call(label.name()).await {
-                let text = text.trim();
-                if !text.is_empty() {
-                    return Some(text.to_owned());
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Prefix of the description note an unnamed value control carries; the
@@ -9127,6 +8981,9 @@ async fn element_and_display_bounds(
     bool,
     Option<String>,
 ) {
+    let Ok(calls) = calls::Calls::shared().await else {
+        return (Vec::new(), Vec::new(), false, None);
+    };
     // Query WINDOW-relative extents and add a deterministic screen offset
     // (X11 window origin + GTK4 CSD inset). This fixes GTK4 — whose
     // CoordType::Screen reports every element at (0,0) — by using the
@@ -9214,18 +9071,7 @@ async fn element_and_display_bounds(
                 )
         });
         if let (Some(window), Some(frame)) = (x11_window, frame) {
-            let accessible_frame = match call(frame.acc.proxies()).await {
-                Some(Ok(proxies)) => match call(proxies.component()).await {
-                    Some(Ok(component)) => {
-                        match call(component.get_extents(CoordType::Screen)).await {
-                            Some(Ok(extents)) => Some(extents),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
+            let accessible_frame = component_extents(calls, &frame.acc, CoordType::Screen).await;
             accessible_frame.and_then(|frame| screen_extent_rebase(window, frame, top_level))
         } else {
             None
@@ -9248,18 +9094,7 @@ async fn element_and_display_bounds(
                 )
         });
         if let Some(frame) = frame {
-            match call(frame.acc.proxies()).await {
-                Some(Ok(proxies)) => match call(proxies.component()).await {
-                    Some(Ok(component)) => {
-                        match call(component.get_extents(CoordType::Window)).await {
-                            Some(Ok(extents)) => Some(extents),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                },
-                _ => None,
-            }
+            component_extents(calls, &frame.acc, CoordType::Window).await
         } else {
             None
         }
@@ -9346,19 +9181,17 @@ async fn element_and_display_bounds(
         (node.frame_ordinal, node.has_component)
     })
     .map(|(idx, node)| async move {
-        let proxies = call(node.acc.proxies()).await?.ok()?;
-        let comp = call(proxies.component()).await?.ok()?;
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
         // origin path.
         if coord == CoordType::Window && !node.in_web_doc {
-            if let Some(Ok(raw)) = call(comp.get_extents(CoordType::Screen)).await {
+            if let Some(raw) = component_extents(calls, &node.acc, CoordType::Screen).await {
                 if screen_answer_overrides_window(raw, display, origin_attested) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));
                 }
             }
         }
-        if let Some(Ok((x, y, w, h))) = call(comp.get_extents(coord)).await {
+        if let Some((x, y, w, h)) = component_extents(calls, &node.acc, coord).await {
             let document_origin = if node.in_web_doc {
                 web_document_origin
             } else {
