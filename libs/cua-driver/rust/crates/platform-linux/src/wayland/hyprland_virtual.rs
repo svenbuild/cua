@@ -71,9 +71,6 @@ impl Compositor for Hyprland {
         super::hyprland::attested_wayland_socket()
     }
     fn keyboard_focus() -> Result<Option<u64>> {
-        if super::hyprland::any_output_asleep()? {
-            return Ok(None);
-        }
         super::hyprland::keyboard_focus()
     }
     fn keyboard_layout() -> Result<u32> {
@@ -498,25 +495,13 @@ fn preflight(pid: u32, address: u64) -> Result<()> {
 /// Fails when the session is locked or asleep, the window is gone or not
 /// `pid`'s, or any of it cannot be read.
 fn focused(pid: u32, address: u64) -> Result<bool> {
-    available()?;
-    super::hyprland::target_is_active(address, Some(pid))
+    super::hyprland::target_takes_input(address, pid)
 }
 
 /// [`focused`], failing when the target lost focus.
 fn ready(pid: u32, address: u64) -> Result<()> {
     if !focused(pid, address)? {
         bail!("the target window lost keyboard focus");
-    }
-    Ok(())
-}
-
-/// The session is unlocked and every output is awake.
-fn available() -> Result<()> {
-    if super::hyprland::session_locked()? {
-        bail!("the session is locked");
-    }
-    if super::hyprland::any_output_asleep()? {
-        bail!("an output is in DPMS standby");
     }
     Ok(())
 }

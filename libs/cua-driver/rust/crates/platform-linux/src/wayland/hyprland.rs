@@ -279,8 +279,49 @@ pub(super) fn verify_capture_peer(connection: &wayland_client::Connection) -> Re
 }
 
 fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
+    serde_json::from_slice(&query_bytes(command)?).context("invalid Hyprland IPC JSON")
+}
+
+/// Several observations of one moment, in one request: Hyprland answers
+/// `[[BATCH]]a;b` with both replies, one after the other.
+fn query_batch(commands: &[&str]) -> Result<Replies> {
+    let bytes = query_bytes(&format!("{BATCH}{}", commands.join(";")))?;
+    Ok(Replies { bytes, read: 0 })
+}
+
+/// The replies to a batch, read in the order of its commands.
+struct Replies {
+    bytes: Vec<u8>,
+    read: usize,
+}
+
+impl Replies {
+    /// The next reply, parsed as [`query`] would parse it alone.
+    fn next<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
+        let mut replies =
+            serde_json::Deserializer::from_slice(&self.bytes[self.read..]).into_iter();
+        let reply = replies
+            .next()
+            .context("Hyprland left a batched IPC request unanswered")?
+            .context("invalid Hyprland IPC JSON")?;
+        self.read += replies.byte_offset();
+        Ok(reply)
+    }
+
+    /// Fails when Hyprland answered more than was read.
+    fn end(self) -> Result<()> {
+        if !self.bytes[self.read..].trim_ascii().is_empty() {
+            bail!("Hyprland answered a batched IPC request with more than its replies");
+        }
+        Ok(())
+    }
+}
+
+const BATCH: &str = "[[BATCH]]";
+
+fn query_bytes(command: &str) -> Result<Vec<u8>> {
     let mut expected_peer = None;
-    query_with(
+    query_bytes_with(
         command,
         QUERY_TIMEOUT,
         QUERY_TOTAL_TIMEOUT,
@@ -327,20 +368,24 @@ fn is_query_timeout(error: &anyhow::Error) -> bool {
 
 /// Retry only a timed-out observation, never an action or an identity failure.
 /// Each attempt discards all previous bytes and opens newly attested sockets.
-fn query_with<T: serde::de::DeserializeOwned>(
+fn query_bytes_with(
     command: &str,
     per_attempt: Duration,
     total: Duration,
     backoff: Duration,
     mut connect: impl FnMut(Instant) -> Result<UnixStream>,
-) -> Result<T> {
+) -> Result<Vec<u8>> {
     let deadline = crate::interaction::operation_deadline(total);
     // Keep this a closed list: a generic "j/" prefix also admits JSON-formatted
     // dispatch commands. JSON output does not imply a read-only operation.
-    let read_only = matches!(
-        command,
-        "j/monitors" | "j/clients" | "j/activewindow" | "j/cursorpos" | "j/locked"
-    );
+    // A batch is read-only when every part of it is.
+    let parts = command.strip_prefix(BATCH).unwrap_or(command);
+    let read_only = parts.split(';').all(|part| {
+        matches!(
+            part,
+            "j/monitors" | "j/clients" | "j/activewindow" | "j/cursorpos" | "j/locked"
+        )
+    });
     for attempt in 1..=QUERY_MAX_ATTEMPTS {
         query_time_remaining(deadline)?;
         let attempt_deadline = deadline.min(Instant::now() + per_attempt);
@@ -350,9 +395,7 @@ fn query_with<T: serde::de::DeserializeOwned>(
         let reply = query_time_remaining(attempt_deadline)
             .and_then(|remaining| read_reply(&mut ipc, command.as_bytes(), remaining));
         match reply {
-            Ok(bytes) => {
-                return serde_json::from_slice(&bytes).context("invalid Hyprland IPC JSON")
-            }
+            Ok(bytes) => return Ok(bytes),
             Err(error) => {
                 if !read_only
                     || !is_query_timeout(&error)
@@ -870,8 +913,10 @@ pub fn single_output_transform() -> Result<u32> {
 }
 
 pub fn list_windows() -> Result<Vec<Window>> {
-    let active = active_workspaces(query("j/monitors")?);
-    windows_from_clients(query("j/clients")?, &active)
+    let mut replies = query_batch(&["j/monitors", "j/clients"])?;
+    let (monitors, clients) = (replies.next()?, replies.next()?);
+    replies.end()?;
+    windows_from_clients(clients, &active_workspaces(monitors))
 }
 
 /// Workspaces whose windows are visible. Windows on an output in DPMS standby
@@ -938,14 +983,19 @@ pub fn focus_window(address: u64) -> Result<()> {
     bail!("Hyprland refused to focus {target}")
 }
 
-/// The window Hyprland sends keyboard input to, or `None` while none has it
-/// or the session is locked. Fails when the lock state cannot be read, so a
-/// lock screen is never mistaken for the old focused window.
+/// The window Hyprland sends keyboard input to, or `None` while none has it,
+/// an output is in standby or the session is locked. Fails when any of it
+/// cannot be read, so a lock screen is never mistaken for the old focused
+/// window.
 pub fn keyboard_focus() -> Result<Option<u64>> {
-    if session_locked()? {
+    let mut replies = query_batch(&["j/monitors", "j/locked", "j/activewindow"])?;
+    let monitors: Vec<Monitor> = replies.next()?;
+    let locked: Locked = replies.next()?;
+    let active: serde_json::Value = replies.next()?;
+    replies.end()?;
+    if is_asleep(&monitors) || locked.locked {
         return Ok(None);
     }
-    let active: serde_json::Value = query("j/activewindow")?;
     Ok(active
         .get("address")
         .and_then(|value| value.as_str())
@@ -978,8 +1028,10 @@ pub(super) fn attested_wayland_socket() -> Result<std::os::unix::net::UnixStream
 /// The window that lies above the window at `address` at the global logical
 /// `point`, described for a refusal; `None` when the window list shows none.
 pub fn occluding_window(address: u64, point: (f64, f64)) -> Result<Option<String>> {
-    let clients: Vec<serde_json::Value> = query("j/clients")?;
-    let monitors: Vec<serde_json::Value> = query("j/monitors")?;
+    let mut replies = query_batch(&["j/clients", "j/monitors"])?;
+    let clients: Vec<serde_json::Value> = replies.next()?;
+    let monitors: Vec<serde_json::Value> = replies.next()?;
+    replies.end()?;
     Ok(occluder(&clients, &monitors, address, point))
 }
 
@@ -1181,8 +1233,11 @@ pub fn capture_region(x: i64, y: i64, width: u32, height: u32) -> Result<image::
 /// Whether any output is in DPMS standby. The plugin refuses all isolated
 /// and foreground input then (`session_unavailable`), by design.
 pub fn any_output_asleep() -> Result<bool> {
-    let monitors: Vec<Monitor> = query("j/monitors")?;
-    Ok(monitors.iter().any(|monitor| !monitor.dpms_status))
+    Ok(is_asleep(&query::<Vec<Monitor>>("j/monitors")?))
+}
+
+fn is_asleep(monitors: &[Monitor]) -> bool {
+    monitors.iter().any(|monitor| !monitor.dpms_status)
 }
 
 #[derive(Deserialize)]
@@ -1302,11 +1357,46 @@ pub fn window_for_pid(pid: u32) -> Option<Window> {
 }
 
 pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
-    let target = window_for_address(address).context("Hyprland target no longer exists")?;
+    let mut replies = query_batch(&["j/monitors", "j/clients", "j/activewindow"])?;
+    let (monitors, clients) = (replies.next()?, replies.next()?);
+    let active: serde_json::Value = replies.next()?;
+    replies.end()?;
+    let windows = windows_from_clients(clients, &active_workspaces(monitors))?;
+    is_active(&windows, &active, address, pid)
+}
+
+/// [`target_is_active`] on an unlocked session with every output awake. An
+/// error on any other, or when any of it cannot be read.
+pub fn target_takes_input(address: u64, pid: u32) -> Result<bool> {
+    let mut replies = query_batch(&["j/locked", "j/monitors", "j/clients", "j/activewindow"])?;
+    let locked: Locked = replies.next()?;
+    let monitors: Vec<Monitor> = replies.next()?;
+    let clients = replies.next()?;
+    let active: serde_json::Value = replies.next()?;
+    replies.end()?;
+    if locked.locked {
+        bail!("the session is locked");
+    }
+    if is_asleep(&monitors) {
+        bail!("an output is in DPMS standby");
+    }
+    let windows = windows_from_clients(clients, &active_workspaces(monitors))?;
+    is_active(&windows, &active, address, Some(pid))
+}
+
+fn is_active(
+    windows: &[Window],
+    active: &serde_json::Value,
+    address: u64,
+    pid: Option<u32>,
+) -> Result<bool> {
+    let target = windows
+        .iter()
+        .find(|window| window.address == address)
+        .context("Hyprland target no longer exists")?;
     if pid.is_some_and(|pid| pid != target.pid) {
         bail!("Hyprland target belongs to a different process");
     }
-    let active: serde_json::Value = query("j/activewindow")?;
     let observed = active
         .get("address")
         .and_then(|v| v.as_str())
@@ -1573,7 +1663,7 @@ mod tests {
     fn timed_out_observation_uses_fresh_connection_and_discards_partial_bytes() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let value: serde_json::Value = query_with(
+        let value: serde_json::Value = parsed_query_with(
             "j/clients",
             Duration::from_millis(30),
             Duration::from_secs(1),
@@ -1598,7 +1688,7 @@ mod tests {
     #[test]
     fn healthy_slow_observation_is_not_retried() {
         let mut attempts = 0;
-        let value: serde_json::Value = query_with(
+        let value: serde_json::Value = parsed_query_with(
             "j/monitors",
             Duration::from_secs(1),
             Duration::from_secs(2),
@@ -1617,7 +1707,7 @@ mod tests {
     fn observation_connection_and_attestation_errors_are_not_retried() {
         for timeout in [false, true] {
             let mut attempts = 0;
-            let error = query_with::<serde_json::Value>(
+            let error = parsed_query_with(
                 "j/clients",
                 QUERY_TIMEOUT,
                 QUERY_TOTAL_TIMEOUT,
@@ -1640,7 +1730,7 @@ mod tests {
     fn observation_retry_must_pass_fresh_attestation() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let error = query_with::<serde_json::Value>(
+        let error = parsed_query_with(
             "j/activewindow",
             Duration::from_millis(30),
             Duration::from_secs(1),
@@ -1668,7 +1758,7 @@ mod tests {
             vec![b' '; MAX_REPLY_BYTES + 1],
         ] {
             let mut attempts = 0;
-            assert!(query_with::<serde_json::Value>(
+            assert!(parsed_query_with(
                 "j/clients",
                 QUERY_TIMEOUT,
                 QUERY_TOTAL_TIMEOUT,
@@ -1688,7 +1778,7 @@ mod tests {
         let mut attempts = 0;
         let mut stalled = Vec::new();
         let start = Instant::now();
-        let error = query_with::<serde_json::Value>(
+        let error = parsed_query_with(
             "j/clients",
             Duration::from_millis(80),
             Duration::from_millis(110),
@@ -1714,7 +1804,7 @@ mod tests {
     fn observation_attempt_cap_applies_with_a_generous_total_budget() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let error = query_with::<serde_json::Value>(
+        let error = parsed_query_with(
             "j/clients",
             Duration::from_millis(30),
             Duration::from_secs(10),
@@ -1736,7 +1826,7 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         let mut client = Some(client);
         let mut attempts = 0;
-        let error = query_with::<serde_json::Value>(
+        let error = parsed_query_with(
             "j/clients",
             Duration::from_millis(10),
             Duration::from_millis(10),
@@ -1759,7 +1849,7 @@ mod tests {
         for command in ["dispatch nop", "j/dispatch nop", "j/unknown"] {
             let mut attempts = 0;
             let mut stalled = Vec::new();
-            assert!(query_with::<serde_json::Value>(
+            assert!(parsed_query_with(
                 command,
                 Duration::from_millis(30),
                 Duration::from_secs(1),
@@ -2320,6 +2410,45 @@ mod tests {
         ] {
             assert!(!permission_option_is_off(&on), "{on}");
         }
+    }
+
+    fn parsed_query_with(
+        command: &str,
+        per_attempt: Duration,
+        total: Duration,
+        backoff: Duration,
+        connect: impl FnMut(Instant) -> Result<UnixStream>,
+    ) -> Result<serde_json::Value> {
+        let reply = query_bytes_with(command, per_attempt, total, backoff, connect)?;
+        serde_json::from_slice(&reply).context("invalid Hyprland IPC JSON")
+    }
+
+    #[test]
+    fn a_batch_answers_every_part_or_fails() {
+        // As Hyprland sends it: the replies are pretty printed and joined.
+        let replies = |bytes: &[u8]| Replies {
+            bytes: bytes.to_vec(),
+            read: 0,
+        };
+        let reply = b"[{\n  \"title\": \"a;b\"\n}]\n\n\n{\"locked\": false, \"by\": \"\xff\"}\n";
+        let mut both = replies(reply);
+        let clients: serde_json::Value = both.next().unwrap();
+        assert_eq!(clients[0]["title"], "a;b");
+        // Broken text in a field nobody reads does not matter, as in `query`.
+        assert!(!both.next::<Locked>().unwrap().locked);
+        both.end().unwrap();
+        // A missing, an unread and an unknown reply are errors.
+        let mut both = replies(reply);
+        both.next::<serde_json::Value>().unwrap();
+        both.next::<Locked>().unwrap();
+        assert!(both.next::<serde_json::Value>().is_err());
+        let mut both = replies(reply);
+        both.next::<serde_json::Value>().unwrap();
+        assert!(both.end().is_err());
+        assert!(replies(b"unknown request")
+            .next::<serde_json::Value>()
+            .is_err());
+        assert!(replies(b"").next::<serde_json::Value>().is_err());
     }
 
     #[test]
