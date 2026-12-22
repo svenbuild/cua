@@ -398,8 +398,9 @@ fn pixels_match(
     let [lx, ly, lw, lh] = layer;
     let x = patch_span(point.0, (frame.x, frame.x + frame.width), (lx, lx + lw));
     let y = patch_span(point.1, (frame.y, frame.y + frame.height), (ly, ly + lh));
-    let window =
-        image::load_from_memory(&super::hyprland::capture(address, Some(pid))?)?.to_rgba8();
+    let window = super::hyprland::capture(address, Some(pid))?;
+    let window = image::RgbaImage::from_raw(window.width, window.height, window.rgba)
+        .context("the window capture has the wrong size")?;
     let screen = super::hyprland::capture_region(x.0 as i64, y.0 as i64, x.1, y.1)?;
     let corner = ((x.0 - frame.x) as u32, (y.0 - frame.y) as u32);
     let at = ((point.0 - x.0) as u32, (point.1 - y.0) as u32);

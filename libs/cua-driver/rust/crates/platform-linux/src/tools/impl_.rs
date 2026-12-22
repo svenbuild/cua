@@ -5109,12 +5109,14 @@ pub(crate) fn normalize_desktop_capture_for_action_frame(
         return Ok((png, action_width, action_height, 1.0));
     }
 
+    let to = (action_width, action_height);
+    if let Some(png) =
+        crate::resample::resize_png_exact(&png, to, crate::resample::Filter::Lanczos3)?
+    {
+        return Ok((png, action_width, action_height, scale_x));
+    }
     let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?;
-    let resized = image.resize_exact(
-        action_width,
-        action_height,
-        image::imageops::FilterType::Lanczos3,
-    );
+    let resized = image.resize_exact(to.0, to.1, image::imageops::FilterType::Lanczos3);
     let mut encoded = std::io::Cursor::new(Vec::new());
     resized.write_to(&mut encoded, image::ImageFormat::Png)?;
     Ok((encoded.into_inner(), action_width, action_height, scale_x))

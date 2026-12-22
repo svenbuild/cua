@@ -65,6 +65,8 @@ mod capture_action_frame;
 mod clipboard;
 #[cfg(target_os = "linux")]
 mod interaction;
+#[cfg(target_os = "linux")]
+mod resample;
 
 #[cfg(target_os = "linux")]
 pub mod atspi;

@@ -28,6 +28,7 @@ use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use cua_driver_core::image_utils::RgbaFrame;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
     wl_callback::{self, WlCallback},
@@ -330,14 +331,14 @@ fn pack_rows(raw: &[u8], width: u32, height: u32, stride: u32, y_invert: bool) -
     Ok(out)
 }
 
-/// Convert a packed frame to RGBA8 in place semantics (returns a new Vec).
+/// Convert a packed frame to RGBA8 in its own buffer.
 /// Returns an error for wl_shm formats outside the four common 32-bit ones.
-pub fn frame_to_rgba8(frame: &RawFrame) -> Result<Vec<u8>> {
+pub fn frame_to_rgba8(frame: RawFrame) -> Result<Vec<u8>> {
     let expected = u64::from(frame.width) * u64::from(frame.height) * 4;
     if expected > MAX_FRAME_BYTES || frame.data.len() as u64 != expected {
         bail!("packed frame length mismatch");
     }
-    let mut rgba = frame.data.clone();
+    let mut rgba = frame.data;
     match frame.format {
         // Memory order B,G,R,[A|X] — swap to R,G,B,A.
         wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888 => {
@@ -450,23 +451,30 @@ pub fn capture_toplevel_frame(address: u64, overlay_cursor: bool) -> Result<RawF
             .file
             .read_exact_at(&mut raw, 0)
             .context("read from shm file failed")?;
+        let packed = stride == width * 4 && !state.y_invert;
         Ok(RawFrame {
             width,
             height,
             format,
-            data: pack_rows(&raw, width, height, stride, state.y_invert)?,
+            data: if packed {
+                raw
+            } else {
+                pack_rows(&raw, width, height, stride, state.y_invert)?
+            },
         })
     })();
     shm_buf.destroy();
     result
 }
 
-/// Per-window PNG capture for the screenshot path. Converts to RGBA and
-/// encodes with the shared core encoder.
-pub fn capture_toplevel_png(address: u64) -> Result<Vec<u8>> {
+/// Per-window capture for the screenshot path, as RGBA pixels.
+pub fn capture_toplevel_rgba(address: u64) -> Result<RgbaFrame> {
     let frame = capture_toplevel_frame(address, false)?;
-    let rgba = frame_to_rgba8(&frame)?;
-    cua_driver_core::image_utils::encode_rgba_to_png(&rgba, frame.width, frame.height)
+    Ok(RgbaFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: frame_to_rgba8(frame)?,
+    })
 }
 
 #[cfg(test)]
@@ -511,10 +519,7 @@ mod tests {
             format: wl_shm::Format::Xrgb8888,
             data: vec![0x10, 0x20, 0x30, 0x00], // B,G,R,X
         };
-        assert_eq!(
-            frame_to_rgba8(&frame).unwrap(),
-            vec![0x30, 0x20, 0x10, 0xFF]
-        );
+        assert_eq!(frame_to_rgba8(frame).unwrap(), vec![0x30, 0x20, 0x10, 0xFF]);
 
         let frame = RawFrame {
             width: 1,
@@ -522,10 +527,7 @@ mod tests {
             format: wl_shm::Format::Abgr8888,
             data: vec![0x10, 0x20, 0x30, 0x77], // already R,G,B,A
         };
-        assert_eq!(
-            frame_to_rgba8(&frame).unwrap(),
-            vec![0x10, 0x20, 0x30, 0x77]
-        );
+        assert_eq!(frame_to_rgba8(frame).unwrap(), vec![0x10, 0x20, 0x30, 0x77]);
     }
 
     #[test]

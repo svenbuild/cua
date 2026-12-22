@@ -1324,15 +1324,18 @@ impl WindowRoute {
                     })
                     .into()
             }
-            WindowRoute::Hyprland => hyprland::capture(xid, pid)
-                .map_err(|error| {
-                    tracing::debug!("Hyprland target capture refused: {error:#}");
-                    surface_identity_unproven(
-                        xid,
-                        "Hyprland target identity or toplevel export could not be verified",
-                    )
-                })
-                .into(),
+            WindowRoute::Hyprland => {
+                return hyprland::capture(xid, pid)
+                    .map(CapturedImage::Rgba)
+                    .map_err(|error| {
+                        tracing::debug!("Hyprland target capture refused: {error:#}");
+                        surface_identity_unproven(
+                            xid,
+                            "Hyprland target identity or toplevel export could not be verified",
+                        )
+                    })
+                    .into()
+            }
             WindowRoute::Niri => {
                 if !niri::is_session() {
                     return Outcome::NotApplicable;

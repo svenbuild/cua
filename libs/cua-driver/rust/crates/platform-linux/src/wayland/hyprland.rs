@@ -7,6 +7,7 @@
 //! protocol object IDs. IPC and capture must belong to the same compositor.
 
 use anyhow::{bail, Context, Result};
+use cua_driver_core::image_utils::RgbaFrame;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -1238,9 +1239,9 @@ fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<
     Ok(target.clone())
 }
 
-pub fn capture(address: u64, pid: Option<u32>) -> Result<Vec<u8>> {
+pub fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     let before = capture_target(&list_windows()?, address, pid)?;
-    let bytes = super::hyprland_capture::capture_toplevel_png(address)?;
+    let frame = super::hyprland_capture::capture_toplevel_rgba(address)?;
     let after = capture_target(&list_windows()?, address, pid)?;
     if before != after {
         bail!("Hyprland target changed during capture; refresh the snapshot");
@@ -1248,18 +1249,16 @@ pub fn capture(address: u64, pid: Option<u32>) -> Result<Vec<u8>> {
     // Keep the established window-local logical coordinate contract. Physical
     // toplevel buffers can use a fractional render scale; do not make callers
     // infer it from a monitor mode or apply an output-origin offset.
-    let image = image::load_from_memory(&bytes)?;
-    if image.width() == before.width && image.height() == before.height {
-        return Ok(bytes);
-    }
-    let image = image.resize_exact(
-        before.width,
-        before.height,
-        image::imageops::FilterType::Triangle,
-    );
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
+    Ok(RgbaFrame {
+        width: before.width,
+        height: before.height,
+        rgba: crate::resample::resize_rgba(
+            frame.rgba,
+            (frame.width, frame.height),
+            (before.width, before.height),
+            crate::resample::Filter::Triangle,
+        )?,
+    })
 }
 
 #[cfg(test)]
@@ -1344,6 +1343,9 @@ mod tests {
         assert_eq!(output_device_rect(&unplaced, &[unnamed]), None);
     }
 
+    if before.width == 0 || before.height == 0 {
+        bail!("Hyprland reports no size for the window");
+    }
     #[test]
     fn window_in_use_is_the_pid_s_most_recently_focused_visible_window() {
         let ranked = |address, pid, focus_order, visible| Window {

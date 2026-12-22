@@ -4,7 +4,7 @@
 use crate::input::focus_guard::X as X11;
 use async_trait::async_trait;
 use cua_driver_core::{
-    image_utils::{CapturedImage, ScreenshotEncoding},
+    image_utils::CapturedImage,
     protocol::ToolResult,
     tool::{Tool, ToolDef},
     window_target::{
@@ -1026,21 +1026,18 @@ impl Tool for GetWindowStateTool {
                             Some(size) => size,
                             None => raw.dimensions()?,
                         };
-                        // X11 can resize pixels directly. Only the final PNG
-                        // is delivered and published as an action frame.
-                        let (png,w,h) = raw.encode(max_dim,ScreenshotEncoding::Png)?;
-                        // An explicit per-call max_image_dimension (0 = native)
-                        // is authoritative; the model-safe cap applies otherwise.
-                        let cap = if explicit_max_image_dimension {
-                            None
-                        } else {
-                            megapixel_long_edge_cap(w, h, WINDOW_SCREENSHOT_MAX_PIXELS)
-                        };
-                        let png = match cap {
-                            Some(edge) => crate::capture::resize_png_if_needed(&png, edge)?,
-                            None => png,
-                        };
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        // Pixels stay pixels through both limits. Only the final
+                        // PNG is delivered and published as an action frame.
+                        let (png, w, h) =
+                            crate::resample::encode_png_capped(raw, max_dim, |w, h| {
+                                // An explicit per-call max_image_dimension (0 = native)
+                                // is authoritative; the model-safe cap applies otherwise.
+                                (!explicit_max_image_dimension)
+                                    .then(|| {
+                                        megapixel_long_edge_cap(w, h, WINDOW_SCREENSHOT_MAX_PIXELS)
+                                    })
+                                    .flatten()
+                            })?;
                         let original_w = if w < orig_w { Some(orig_w) } else { None };
                         let (b64, file_path) = if let Some(ref path) = screenshot_out_file {
                             std::fs::write(path, &png)?;
